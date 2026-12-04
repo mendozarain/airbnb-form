@@ -18,7 +18,7 @@ spec:
       timeoutSeconds: 300
       containers:
         - name: app
-          image: asia-southeast1-docker.pkg.dev/cozy-d714/cozy/api:latest
+          image: asia-southeast1-docker.pkg.dev/cozy-d714/cozy/api@sha256:8cff8d5ebb00f945a94a420fee7ec1babd1cd7df9de850bc3927466f92fe4750
           ports:
             - name: http1
               containerPort: 8080
