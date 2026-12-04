@@ -65,7 +65,7 @@ spec:
             - name: HOSTEX_TIMEZONE
               value: "Asia/Manila"
             - name: ENABLE_HOSTEX_INVITE_AUTOMATION
-              value: "true"
+              value: "false"
             - name: BROWSER_USE_1PASSWORD_INTEGRATION_ID
               value: "83275080-9d99-4c9a-ab00-af8b8d4df907"
             - name: BROWSER_USE_1PASSWORD_ITEM_ID
