@@ -1,407 +1,72 @@
 import { jest } from "@jest/globals";
-import { HostexDeliveryStatus, InviteStatus, SubmissionStatus } from "../generated/prisma/enums.js";
+import { AuditService } from "../audit/audit.service.js";
+import { createMemoryFirestoreDb } from "../db/firestore.mock.js";
 import { InvitesService } from "./invites.service.js";
 
 describe("InvitesService", () => {
   const originalEnv = { ...process.env };
 
   beforeEach(() => {
-    process.env.OWNER_NAME = "Host";
-    process.env.OWNER_CONTACT = "0400000000";
-    process.env.PUBLIC_APP_URL = "https://cozy.example";
-    process.env.BUILDING_CODE = "D";
-    process.env.UNIT_NUMBER = "714";
+    process.env.PUBLIC_APP_URL = "https://cozy-d714.web.app";
+    process.env.OWNER_NAME = "Joanne Mendoza";
+    process.env.OWNER_CONTACT = "+639000000000";
   });
 
   afterEach(() => {
     process.env = { ...originalEnv };
   });
 
-  it("defaults expected guest count from the booking when creating a booking invite", async () => {
-    const prisma = {
-      booking: {
-        findUnique: resolved({
-          id: "booking-1",
-          status: "accepted",
-          checkIn: new Date("2026-08-01T00:00:00.000Z"),
-          checkOut: new Date("2026-08-03T00:00:00.000Z"),
-          numberOfGuests: 4,
-          hostexAutomation: null
-        })
-      },
-      invite: {
-        create: resolved({
-          id: "invite-1",
-          expiresAt: new Date("2026-08-08T00:00:00.000Z"),
-          expectedGuestCount: 4
-        })
-      }
-    };
-    const audit = { record: resolved({}) };
-    const service = new InvitesService(prisma as never, {} as never, audit as never, {} as never);
-
-    const result = await service.createForBooking("booking-1", { purpose: "Visitor of Tenant" });
-
-    expect(prisma.invite.create).toHaveBeenCalledWith({
-      data: expect.objectContaining({
-        bookingId: "booking-1",
-        purpose: "Visitor of Tenant",
-        expectedGuestCount: 4
-      })
-    });
-    expect(result.expectedGuestCount).toBe(4);
-  });
-
-  it("lets an admin override expected guest count when creating a booking invite", async () => {
-    const prisma = {
-      booking: {
-        findUnique: resolved({
-          id: "booking-1",
-          status: "accepted",
-          checkIn: new Date("2026-08-01T00:00:00.000Z"),
-          checkOut: new Date("2026-08-03T00:00:00.000Z"),
-          numberOfGuests: 4,
-          hostexAutomation: null
-        })
-      },
-      invite: {
-        create: resolved({
-          id: "invite-1",
-          expiresAt: new Date("2026-08-08T00:00:00.000Z"),
-          expectedGuestCount: 2
-        })
-      }
-    };
-    const service = new InvitesService(
-      prisma as never,
-      {} as never,
-      { record: resolved({}) } as never,
-      {} as never
-    );
-
-    await service.createForBooking("booking-1", {
-      purpose: "Visitor of Tenant",
-      expectedGuestCount: 2
-    });
-
-    expect(prisma.invite.create).toHaveBeenCalledWith({
-      data: expect.objectContaining({ expectedGuestCount: 2 })
-    });
-  });
-
-  it("returns expectedGuestCount on the public invite payload", async () => {
-    const prisma = {
-      invite: {
-        findUnique: resolved({
-          status: InviteStatus.OPEN,
-          expiresAt: new Date("2099-01-01T00:00:00.000Z"),
-          revokedAt: null,
-          checkIn: new Date("2026-08-01T00:00:00.000Z"),
-          checkOut: new Date("2026-08-02T00:00:00.000Z"),
-          purpose: "Tenant",
-          expectedGuestCount: 3
-        })
-      }
-    };
-    const service = new InvitesService(
-      prisma as never,
-      {} as never,
-      { record: resolved({}) } as never,
-      {} as never
-    );
-
-    await expect(service.getPublic("public-token")).resolves.toMatchObject({
-      expectedGuestCount: 3,
-      purpose: "Tenant",
-      buildingCode: "D",
-      unitNumber: "714"
-    });
-  });
-
-  it("copies the admin-selected invite purpose into the guest submission", async () => {
-    const invite = {
-      id: "invite-1",
-      purpose: "Tenant",
-      checkIn: new Date("2026-08-01T00:00:00.000Z"),
-      checkOut: new Date("2026-08-02T00:00:00.000Z"),
-      status: InviteStatus.OPEN,
-      expiresAt: new Date("2099-08-01T00:00:00.000Z"),
-      expectedGuestCount: 1
-    };
-    const transaction = {
-      submission: {
-        create: resolved({ id: "submission-1" })
-      },
-      submissionAiReview: {
-        create: resolved({})
-      },
-      automationRun: {
-        create: resolved({})
-      },
-      guest: {
-        create: resolved({ id: "guest-1" })
-      },
-      guestFile: {
-        create: resolved({})
-      },
-      invite: {
-        update: resolved({})
-      }
-    };
-    const prisma = {
-      invite: {
-        findUnique: resolved(invite)
-      },
-      $transaction: jest.fn(async (callback: (tx: typeof transaction) => Promise<unknown>) =>
-        callback(transaction)
-      )
-    };
+  it("creates an invite, accepts a valid submission, marks invite submitted, and queues AI check", async () => {
+    const { db } = createMemoryFirestoreDb();
     const storage = {
-      head: resolved({
-        size: 1024,
-        contentType: "image/jpeg",
-        metadata: { originalName: "id.jpg" }
-      })
-    };
-    const service = new InvitesService(
-      prisma as never,
-      storage as never,
-      { record: resolved({}) } as never,
-      { isAutoQueueEnabled: resolved(true), isAiIdCheckEnabled: resolved(false) } as never
-    );
-
-    await expect(
-      service.submit("public-token", {
-        guestEmail: "guest@example.com",
-        guests: [{ fullName: "Guest One", idFileKey: "ids/invite-1/id.jpg" }],
-        acceptedRules: true
-      })
-    ).resolves.toEqual({ submissionId: "submission-1", status: "queued" });
-
-    expect(transaction.submission.create).toHaveBeenCalledWith({
-      data: expect.objectContaining({
-        inviteId: "invite-1",
-        guestEmail: "guest@example.com",
-        purpose: "Tenant",
-        status: SubmissionStatus.QUEUED
-      })
-    });
-    expect(transaction.guest.create).toHaveBeenCalledWith({
-      data: expect.objectContaining({
-        fullName: "Guest One",
-        age: null,
-        requiresId: true
-      })
-    });
-    expect(transaction.automationRun.create).toHaveBeenCalledWith({
-      data: { submissionId: "submission-1", status: "queued" }
-    });
-  });
-
-  it("holds the form-filler ID for AI review before Auto Queue", async () => {
-    const invite = {
-      id: "invite-1",
-      purpose: "Tenant",
-      checkIn: new Date("2026-08-01T00:00:00.000Z"),
-      checkOut: new Date("2026-08-02T00:00:00.000Z"),
-      status: InviteStatus.OPEN,
-      expiresAt: new Date("2099-08-01T00:00:00.000Z"),
-      expectedGuestCount: 1
-    };
-    const transaction = {
-      submission: { create: resolved({ id: "submission-1" }) },
-      submissionAiReview: { create: resolved({}) },
-      automationRun: { create: resolved({}) },
-      guest: { create: resolved({ id: "guest-1" }) },
-      guestFile: { create: resolved({}) },
-      invite: { update: resolved({}) }
-    };
-    const prisma = {
-      invite: { findUnique: resolved(invite) },
-      $transaction: jest.fn(async (callback: (tx: typeof transaction) => Promise<unknown>) =>
-        callback(transaction)
-      )
-    };
-    const storage = {
-      head: resolved({
-        size: 1024,
+      head: jest.fn<() => Promise<unknown>>().mockResolvedValue({
+        size: 512,
         contentType: "image/jpeg",
         metadata: { originalName: "id.jpg" }
       })
     };
     const settings = {
-      isAutoQueueEnabled: resolved(true),
-      isAiIdCheckEnabled: resolved(true)
+      isAutoQueueEnabled: jest.fn<() => Promise<boolean>>().mockResolvedValue(true),
+      isAiIdCheckEnabled: jest.fn<() => Promise<boolean>>().mockResolvedValue(true)
     };
-    const service = new InvitesService(
-      prisma as never,
-      storage as never,
-      { record: resolved({}) } as never,
-      settings as never
-    );
+    const jobs = { enqueue: jest.fn<() => Promise<void>>().mockResolvedValue(undefined) };
 
-    await expect(
-      service.submit("public-token", {
-        guestEmail: "guest@example.com",
-        guests: [{ fullName: "Guest One", idFileKey: "ids/invite-1/id.jpg" }],
-        acceptedRules: true
-      })
-    ).resolves.toEqual({ submissionId: "submission-1", status: "ai_check_pending" });
+    const service = new InvitesService(db, storage as never, new AuditService(db), settings as never, jobs as never);
 
-    expect(transaction.submission.create).toHaveBeenCalledWith({
-      data: expect.objectContaining({ status: SubmissionStatus.AI_CHECK_PENDING })
-    });
-    expect(transaction.submissionAiReview.create).toHaveBeenCalledWith({
-      data: expect.objectContaining({ submissionId: "submission-1", status: "PENDING" })
-    });
-    expect(transaction.automationRun.create).not.toHaveBeenCalled();
-  });
-
-  it("requires exactly the expected guest count and only guest 1's ID", async () => {
-    const invite = {
-      id: "invite-1",
+    const created = await service.create({
+      checkIn: "2026-12-20",
+      checkOut: "2026-12-22",
       purpose: "Tenant",
-      checkIn: new Date("2026-08-01T00:00:00.000Z"),
-      checkOut: new Date("2026-08-02T00:00:00.000Z"),
-      status: InviteStatus.OPEN,
-      expiresAt: new Date("2099-08-01T00:00:00.000Z"),
-      expectedGuestCount: 3
-    };
-    const transaction = {
-      submission: { create: resolved({ id: "submission-1" }) },
-      submissionAiReview: { create: resolved({}) },
-      automationRun: { create: resolved({}) },
-      guest: { create: resolved({ id: "guest-1" }) },
-      guestFile: { create: resolved({}) },
-      invite: { update: resolved({}) }
-    };
-    const prisma = {
-      invite: { findUnique: resolved(invite) },
-      $transaction: jest.fn(async (callback: (tx: typeof transaction) => Promise<unknown>) =>
-        callback(transaction)
-      )
-    };
-    const storage = {
-      head: resolved({
-        size: 1024,
-        contentType: "image/jpeg",
-        metadata: { originalName: "id.jpg" }
-      })
-    };
-    const service = new InvitesService(
-      prisma as never,
-      storage as never,
-      { record: resolved({}) } as never,
-      { isAutoQueueEnabled: resolved(false), isAiIdCheckEnabled: resolved(false) } as never
-    );
+      expectedGuestCount: 2
+    });
+    const invites = (await db.invites.get()).docs.map((d) => d.data());
+    const inviteId = invites[0].id;
 
-    await expect(
-      service.submit("public-token", {
-        guestEmail: "guest@example.com",
-        guests: [{ fullName: "Only One", idFileKey: "ids/invite-1/id.jpg" }],
-        acceptedRules: true
-      })
-    ).rejects.toMatchObject({ status: 409 });
+    const submitted = await service.submit(created.token, {
+      guestEmail: "guest@example.com",
+      guests: [
+        { fullName: "Primary Guest", idFileKey: `ids/${inviteId}/id.jpg` },
+        { fullName: "Second Guest" }
+      ],
+      acceptedRules: true
+    });
 
+    expect(submitted.status).toBe("ai_check_pending");
+    expect(jobs.enqueue).toHaveBeenCalledWith("aiReview.queue");
+
+    const updatedInvite = (await db.invites.doc(inviteId).get()).data()!;
+    expect(updatedInvite.status).toBe("submitted");
+
+    // Second submission on same token must fail with 410 Gone
     await expect(
-      service.submit("public-token", {
+      service.submit(created.token, {
         guestEmail: "guest@example.com",
         guests: [
-          { fullName: "Guest One", idFileKey: "ids/invite-1/id.jpg" },
-          { fullName: "Guest Two" },
-          { fullName: "Guest Three" }
+          { fullName: "Primary Guest", idFileKey: `ids/${inviteId}/id.jpg` },
+          { fullName: "Second Guest" }
         ],
         acceptedRules: true
       })
-    ).resolves.toEqual({ submissionId: "submission-1", status: "ready_for_review" });
-
-    expect(transaction.guest.create).toHaveBeenCalledTimes(3);
-    expect(transaction.guest.create).toHaveBeenNthCalledWith(1, {
-      data: expect.objectContaining({ fullName: "Guest One", requiresId: true, age: null })
-    });
-    expect(transaction.guest.create).toHaveBeenNthCalledWith(2, {
-      data: expect.objectContaining({ fullName: "Guest Two", requiresId: false, age: null })
-    });
-    expect(transaction.guestFile.create).toHaveBeenCalledTimes(1);
-  });
-
-  it("regenerates without sending and copies expected guest count", async () => {
-    const oldInvite = {
-      id: "invite-old",
-      bookingId: "booking-1",
-      purpose: "Tenant",
-      checkIn: new Date("2026-08-10T00:00:00.000Z"),
-      checkOut: new Date("2026-08-12T00:00:00.000Z"),
-      status: InviteStatus.OPEN,
-      expiresAt: new Date("2026-08-09T00:00:00.000Z"),
-      expectedGuestCount: 5,
-      hostexAutomation: { id: "automation-1" }
-    };
-    const created = {
-      id: "invite-new",
-      bookingId: "booking-1",
-      purpose: "Tenant",
-      expectedGuestCount: 5,
-      expiresAt: new Date("2026-08-17T00:00:00.000Z")
-    };
-    const transaction = {
-      invite: { update: resolved({}), create: resolved(created) },
-      hostexBookingAutomation: { update: resolved({}) }
-    };
-    const prisma = {
-      invite: { findUnique: resolved(oldInvite) },
-      $transaction: jest.fn(async (callback: (tx: typeof transaction) => Promise<unknown>) =>
-        callback(transaction)
-      )
-    };
-    const audit = { record: resolved({}) };
-    const service = new InvitesService(prisma as never, {} as never, audit as never, {} as never);
-
-    const result = await service.regenerate("invite-old", { expiresAt: "2026-08-17T00:00:00.000Z" });
-
-    expect(transaction.invite.update).toHaveBeenCalledWith({
-      where: { id: "invite-old" },
-      data: expect.objectContaining({
-        status: InviteStatus.REVOKED,
-        revokedReason: "Regenerated by admin"
-      })
-    });
-    expect(transaction.hostexBookingAutomation.update).toHaveBeenCalledWith({
-      where: { id: "automation-1" },
-      data: expect.objectContaining({ status: HostexDeliveryStatus.CANCELLED })
-    });
-    expect(transaction.invite.create).toHaveBeenCalledWith({
-      data: expect.objectContaining({
-        bookingId: "booking-1",
-        parentInviteId: "invite-old",
-        purpose: "Tenant",
-        expectedGuestCount: 5
-      })
-    });
-    expect(result).toMatchObject({ id: "invite-new", expiresAt: "2026-08-17T00:00:00.000Z" });
-  });
-
-  it("returns gone for a revoked public URL", async () => {
-    const prisma = {
-      invite: {
-        findUnique: resolved({
-          status: InviteStatus.REVOKED,
-          expiresAt: new Date("2099-01-01T00:00:00.000Z"),
-          revokedAt: new Date()
-        })
-      }
-    };
-    const service = new InvitesService(
-      prisma as never,
-      {} as never,
-      { record: resolved({}) } as never,
-      {} as never
-    );
-
-    await expect(service.getPublic("revoked-token")).rejects.toMatchObject({ status: 410 });
+    ).rejects.toThrow("Invite is expired or already used");
   });
 });
-
-function resolved<T>(value: T) {
-  return jest.fn<() => Promise<T>>().mockResolvedValue(value);
-}

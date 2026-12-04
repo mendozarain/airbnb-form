@@ -1,4 +1,3 @@
-import { Injectable } from "@nestjs/common";
 import type { EmailTemplate } from "@cozy-d-714/shared";
 import { requiredEnv } from "../config/env.js";
 import {
@@ -266,7 +265,6 @@ function formatEmailDate(value: string) {
   }).format(new Date(`${value.slice(0, 10)}T00:00:00Z`));
 }
 
-@Injectable()
 export class EmailService {
   configured() {
     return Boolean(process.env.AGENTMAIL_API_KEY?.trim() && process.env.AGENTMAIL_INBOX_ID?.trim());

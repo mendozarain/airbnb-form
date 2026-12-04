@@ -1,5 +1,4 @@
 import { CloudTasksClient } from "@google-cloud/tasks";
-import { Injectable, Logger } from "@nestjs/common";
 import { isBrowserJob, type JobMessage, type JobName } from "./job-names.js";
 
 type LocalHandler = (message: JobMessage) => Promise<void>;
@@ -11,9 +10,7 @@ export type EnqueueOptions = Omit<JobMessage, "job"> & { delaySeconds?: number }
 
 // Sends a job to Google Cloud Tasks when GCP_TASKS_PROJECT is configured. Without it (local development)
 // the job runs in-process shortly after. Never throws: a lost wake-up is recovered by scheduled reconcile.
-@Injectable()
 export class JobDispatcher {
-  private readonly logger = new Logger(JobDispatcher.name);
   private localHandler?: LocalHandler;
   private tasks?: CloudTasksClient;
 
@@ -58,11 +55,12 @@ export class JobDispatcher {
         }
       });
     } catch (error) {
-      this.logger.error(`Could not enqueue ${job}: ${error instanceof Error ? error.message : String(error)}`);
+      console.error(
+        `[JobDispatcher] Could not enqueue ${job}: ${error instanceof Error ? error.message : String(error)}`
+      );
     }
   }
 
-  // Wakes a job at a specific future time using Cloud Tasks scheduleTime (up to 30 days).
   async wakeAt(job: JobName, at: Date) {
     const delaySeconds = Math.max(0, Math.ceil((at.getTime() - Date.now()) / 1000));
     await this.enqueue(job, { delaySeconds });
@@ -73,7 +71,9 @@ export class JobDispatcher {
     if (!handler) return;
     const timer = setTimeout(() => {
       handler(message).catch((error) =>
-        this.logger.error(`${message.job} failed: ${error instanceof Error ? error.message : String(error)}`)
+        console.error(
+          `[JobDispatcher] ${message.job} failed: ${error instanceof Error ? error.message : String(error)}`
+        )
       );
     }, Math.max(delaySeconds, 0) * 1000);
     timer.unref?.();

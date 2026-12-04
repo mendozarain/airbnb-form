@@ -1,5 +1,3 @@
-import { Injectable } from "@nestjs/common";
-import { airbnbExtraGuestFeeError } from "@cozy-d-714/shared";
 import { requiredEnv } from "../config/env.js";
 
 const HOSTEX_API_BASE = "https://api.hostex.io/v3";
@@ -33,36 +31,6 @@ export type HostexReservation = {
   booked_at?: string | null;
   cancelled_at?: string | null;
   conversation_id?: string | null;
-};
-
-export type HostexAvailability = { date: string; available: boolean };
-export type HostexListing = { channelType: string; listingId: string };
-export type HostexListingCalendarDay = {
-  date: string;
-  price?: number | null;
-  inventory?: number | null;
-  restrictions?: unknown;
-};
-
-export type HostexDiscountRule = { discount: number; days: number };
-export type HostexAirbnbPriceRules = {
-  listing_currency?: string;
-  base_price?: number;
-  weekend_price?: number | null;
-  long_term_discount?: HostexDiscountRule[];
-  early_bird_discount?: HostexDiscountRule[];
-  last_minute_discount?: HostexDiscountRule[];
-  high_rated_guest_discount?: boolean;
-  mobile_only_discount?: boolean;
-  extra_guest_fee?: number;
-  max_guests?: number;
-  minimum_stay?: number;
-  maximum_stay?: number;
-  advance_notice?: number | null;
-  availability_window?: number;
-  preparation_time?: number;
-  days_of_week_check_in?: number[];
-  days_of_week_check_out?: number[];
 };
 
 export type HostexConversation = {
@@ -104,7 +72,6 @@ export class HostexUncertainSendError extends HostexTransportError {
   }
 }
 
-@Injectable()
 export class HostexClient {
   async listReservations(input: {
     propertyId: number;
@@ -164,86 +131,6 @@ export class HostexClient {
       if (error instanceof HostexApiError) throw error;
       throw new HostexUncertainSendError(error);
     }
-  }
-
-  async getAvailabilities(propertyId: number, startDate: string, endDate: string) {
-    const payload = await this.request<{ properties?: Array<{ availabilities?: HostexAvailability[] }> }>(
-      "GET",
-      "/availabilities",
-      { query: { property_ids: propertyId, start_date: startDate, end_date: endDate } }
-    );
-    return payload.data?.properties?.[0]?.availabilities ?? [];
-  }
-
-  async getListingCalendars(startDate: string, endDate: string, listings: HostexListing[]) {
-    const payload = await this.request<{
-      listings?: Array<{
-        channel_type: string;
-        listing_id: string;
-        calendar?: HostexListingCalendarDay[];
-      }>;
-    }>("POST", "/listings/calendar", {
-      body: {
-        start_date: startDate,
-        end_date: endDate,
-        listings: listings.map((listing) => ({
-          channel_type: listing.channelType,
-          listing_id: listing.listingId
-        }))
-      }
-    });
-    return payload.data?.listings ?? [];
-  }
-
-  async submitPrices(
-    channelType: string,
-    listingId: string,
-    prices: Array<{ start_date: string; end_date: string; price: number }>
-  ) {
-    const payload = await this.request<never>("POST", "/listings/prices", {
-      body: { channel_type: channelType, listing_id: listingId, prices }
-    });
-    return { requestId: payload.request_id ?? null };
-  }
-
-  // Per-date min stay for every channel. Success only means Hostex queued the task.
-  // min_stay_on_arrival is the field Airbnb, Booking.com, Agoda, and Hostex direct share.
-  async submitRestrictions(
-    channelType: string,
-    listingId: string,
-    restrictions: Array<{ start_date: string; end_date: string; min_stay_on_arrival: number }>
-  ) {
-    const payload = await this.request<never>("POST", "/listings/restrictions", {
-      body: { channel_type: channelType, listing_id: listingId, restrictions }
-    });
-    return { requestId: payload.request_id ?? null };
-  }
-
-  async getAirbnbPriceAndRules(listingId: string) {
-    const payload = await this.request<HostexAirbnbPriceRules>("GET", "/listings/airbnb/price_and_rules", {
-      query: { listing_id: listingId }
-    });
-    if (!payload.data) throw new HostexApiError("Hostex returned no Airbnb settings", "empty");
-    return payload.data;
-  }
-
-  async updateAirbnbPriceAndRules(
-    listingId: string,
-    settings: HostexAirbnbPriceRules,
-    guard?: { extraGuestFeeMinimum: number }
-  ) {
-    if (settings.extra_guest_fee !== undefined) {
-      const minimum = guard?.extraGuestFeeMinimum;
-      const issue =
-        minimum === undefined
-          ? "Airbnb extra-guest fee requires its configured minimum"
-          : airbnbExtraGuestFeeError(settings.extra_guest_fee, minimum);
-      if (issue) throw new Error(issue);
-    }
-    const payload = await this.request<never>("POST", "/listings/airbnb/price_and_rules", {
-      body: { listing_id: listingId, settings }
-    });
-    return { requestId: payload.request_id ?? null };
   }
 
   private async request<T>(

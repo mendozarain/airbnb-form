@@ -1,4 +1,22 @@
 {
+  "auth": {
+    "providers": {
+      "emailPassword": true,
+      "googleSignIn": {
+        "oAuthBrandDisplayName": "Cozy D-714",
+        "supportEmail": "mendozarhainne@gmail.com",
+        "authorizedRedirectUris": [
+          "https://cozy-d714.firebaseapp.com/__/auth/handler",
+          "https://cozy-d714.web.app/__/auth/handler",
+          "http://localhost:5173"
+        ]
+      }
+    }
+  },
+  "firestore": {
+    "rules": "firestore.rules",
+    "indexes": "firestore.indexes.json"
+  },
   "hosting": {
     "public": "frontend/dist",
     "ignore": [

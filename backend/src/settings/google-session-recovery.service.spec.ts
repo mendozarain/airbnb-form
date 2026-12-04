@@ -1,23 +1,19 @@
 import { describe, expect, it, jest } from "@jest/globals";
+import { createMemoryFirestoreDb } from "../db/firestore.mock.js";
 import { GoogleSessionRecoveryService } from "./google-session-recovery.service.js";
 
 describe("GoogleSessionRecoveryService", () => {
   it("does not call Browser Use when the existing session verifies", async () => {
+    const { db } = createMemoryFirestoreDb();
     const snapshot = {
       state: { cookies: [], origins: [] },
       pointer: {
         key: "google/sessions/current.json",
         version: "current",
         savedAt: "2026-09-10T00:00:00.000Z",
-        source: "manual"
+        source: "manual" as const
       },
-      pointerUpdatedAt: new Date("2026-09-10T00:00:00.000Z")
-    };
-    const prisma = {
-      appSetting: {
-        findUnique: jest.fn<() => Promise<null>>().mockResolvedValue(null),
-        upsert: jest.fn<() => Promise<object>>().mockResolvedValue({})
-      }
+      pointerUpdatedAt: "2026-09-10T00:00:00.000Z"
     };
     const browserUse = {
       configured: jest.fn(() => true),
@@ -41,7 +37,7 @@ describe("GoogleSessionRecoveryService", () => {
         .mockResolvedValue(true)
     };
     const service = new GoogleSessionRecoveryService(
-      prisma as never,
+      db,
       browserUse as never,
       google as never,
       {} as never
@@ -55,31 +51,33 @@ describe("GoogleSessionRecoveryService", () => {
   });
 
   it("keeps a live recovery lease closed and allows an expired lease to resume", async () => {
-    let value: unknown = {
-      state: "recovering",
-      leaseUntil: new Date(Date.now() + 60_000).toISOString(),
-      alertDelivery: { attempts: 0 }
-    };
-    const prisma = {
-      appSetting: {
-        findUnique: jest
-          .fn<() => Promise<{ value: unknown }>>()
-          .mockImplementation(() => Promise.resolve({ value }))
-      }
-    };
+    const { db } = createMemoryFirestoreDb();
+    await db.settings.doc("google_recovery_state").set({
+      key: "google_recovery_state",
+      value: {
+        state: "recovering",
+        leaseUntil: new Date(Date.now() + 60_000).toISOString(),
+        alertDelivery: { attempts: 0 }
+      },
+      updatedAt: new Date().toISOString()
+    });
     const service = new GoogleSessionRecoveryService(
-      prisma as never,
+      db,
       { configured: () => true } as never,
       {} as never,
       {} as never
     );
 
     await expect(service.queueMayRun()).resolves.toBe(false);
-    value = {
-      state: "recovering",
-      leaseUntil: new Date(Date.now() - 60_000).toISOString(),
-      alertDelivery: { attempts: 0 }
-    };
+    await db.settings.doc("google_recovery_state").set({
+      key: "google_recovery_state",
+      value: {
+        state: "recovering",
+        leaseUntil: new Date(Date.now() - 60_000).toISOString(),
+        alertDelivery: { attempts: 0 }
+      },
+      updatedAt: new Date().toISOString()
+    });
     await expect(service.queueMayRun()).resolves.toBe(true);
   });
 });

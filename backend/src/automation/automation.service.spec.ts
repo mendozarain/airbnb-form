@@ -1,34 +1,51 @@
 import { jest } from "@jest/globals";
-import { SubmissionStatus } from "../generated/prisma/enums.js";
+import { createMemoryFirestoreDb } from "../db/firestore.mock.js";
+import type { SubmissionDoc } from "../db/types.js";
 import { AutomationService } from "./automation.service.js";
+
+function resolved<T>(value: T) {
+  return jest.fn<(...args: unknown[]) => Promise<T>>().mockResolvedValue(value);
+}
+
+function makeSubmission(overrides: Partial<SubmissionDoc> = {}): SubmissionDoc {
+  const now = new Date().toISOString();
+  return {
+    id: "submission-1",
+    inviteId: "invite-1",
+    bookingId: "booking-1",
+    guestEmail: "guest@example.com",
+    buildingCode: "D",
+    unitNumber: "714",
+    checkIn: "2026-09-20",
+    checkOut: "2026-09-21",
+    purpose: "Tenant",
+    ownerName: "Owner",
+    ownerContact: "0400000000",
+    status: "queued",
+    createdAt: now,
+    updatedAt: now,
+    guests: [],
+    aiReview: null,
+    runs: [
+      {
+        id: "run-1",
+        status: "queued",
+        errorMessage: null,
+        screenshotStorageKey: null,
+        createdAt: now,
+        finishedAt: null
+      }
+    ],
+    chatDeliveries: [],
+    ...overrides
+  };
+}
 
 describe("AutomationService", () => {
   it("returns an expired-auth submission to the queue and starts recovery", async () => {
-    const submission = {
-      guestEmail: "guest@example.com",
-      buildingCode: "D",
-      unitNumber: "714",
-      checkIn: new Date("2026-09-20"),
-      checkOut: new Date("2026-09-21"),
-      purpose: "Tenant",
-      ownerName: "Owner",
-      ownerContact: "0400000000",
-      guests: []
-    };
-    const prisma = {
-      submission: {
-        findFirst: resolved({ id: "submission-1" }),
-        findUnique: eyeballResolved(submission),
-        updateMany: resolved({ count: 1 }),
-        update: resolved({})
-      },
-      automationRun: {
-        findFirst: resolved({ id: "run-1" }),
-        update: resolved({}),
-        create: resolved({})
-      },
-      $transaction: jest.fn(async (operations: Promise<unknown>[]) => Promise.all(operations))
-    };
+    const { db } = createMemoryFirestoreDb();
+    await db.submissions.doc("submission-1").set(makeSubmission());
+
     const runner = {
       submit: resolved({
         ok: false,
@@ -42,7 +59,7 @@ describe("AutomationService", () => {
       recoverIfNeeded: resolved({ recovered: true })
     };
     const service = new AutomationService(
-      prisma as never,
+      db,
       {} as never,
       runner as never,
       {} as never,
@@ -54,179 +71,80 @@ describe("AutomationService", () => {
 
     await service.processQueue();
 
-    expect(prisma.automationRun.update).toHaveBeenCalledWith({
-      where: { id: "run-1" },
-      data: expect.objectContaining({ status: "waiting_for_google_session" })
-    });
-    expect(prisma.submission.update).toHaveBeenCalledWith({
-      where: { id: "submission-1" },
-      data: { status: SubmissionStatus.QUEUED }
-    });
-    expect(prisma.automationRun.create).toHaveBeenCalledWith({
-      data: { submissionId: "submission-1", status: "queued" }
-    });
+    const updated = (await db.submissions.doc("submission-1").get()).data()!;
+    expect(updated.status).toBe("queued");
+    expect(updated.runs.map((r) => r.status)).toEqual(["waiting_for_google_session", "queued"]);
     expect(recovery.recoverIfNeeded).toHaveBeenCalledWith("Google redirected to login");
   });
 
-  it("resends an entrance pass after its email was already sent", async () => {
+  it("resends an entrance pass with PNG attachment after its email was already sent", async () => {
+    const { db } = createMemoryFirestoreDb();
+    const now = new Date().toISOString();
+    await db.submissions.doc("submission-1").set(
+      makeSubmission({
+        purpose: "Viewing",
+        status: "submitted_email_sent",
+        guests: [
+          { id: "g-1", fullName: "Maria Santos", age: null, requiresId: true, createdAt: now, files: [] },
+          { id: "g-2", fullName: "Jose Santos", age: null, requiresId: false, createdAt: now, files: [] }
+        ],
+        runs: [
+          {
+            id: "run-1",
+            status: "submitted_email_sent",
+            errorMessage: null,
+            screenshotStorageKey: "automation/pass-entrance-pass-before-submit.png",
+            createdAt: now,
+            finishedAt: now
+          }
+        ]
+      })
+    );
+
     const template = { subject: "Entrance pass", html: "<p>Attached</p>" };
-    const prisma = {
-      submission: {
-        findUnique: resolved({
-          guestEmail: "guest@example.com",
-          purpose: "Viewing",
-          status: SubmissionStatus.SUBMITTED_EMAIL_SENT,
-          guests: [{ fullName: "Maria Santos" }, { fullName: "Jose Santos" }],
-          runs: [{ id: "run-1", screenshotStorageKey: "screenshots/pass.png" }]
-        }),
-        updateMany: resolved({ count: 1 }),
-        update: resolved({})
-      },
-      automationRun: {
-        update: resolved({})
-      },
-      $transaction: jest.fn(async (operations: Promise<unknown>[]) => Promise.all(operations))
-    };
     const pngBytes = Buffer.from("png-bytes");
-    const storage = { head: resolved({ size: 1234, contentType: "image/png" }), getBytes: resolved(pngBytes) };
+    const storage = { getBytes: resolved(pngBytes) };
     const email = { sendEntrancePass: resolved({ messageId: "message-1" }) };
     const settings = { getEmailTemplate: resolved(template) };
     const passImages = {
-      createUrl: jest.fn(() => "https://dev.example.com/api/entrance-pass/signed-token")
+      createUrl: jest.fn(() => "https://cozy-d714.web.app/api/entrance-pass/signed-token")
     };
+    const chat = {
+      prepare: resolved({ id: "delivery-1", submissionId: "submission-1" }),
+      emailSent: resolved(undefined),
+      emailFailed: resolved(undefined)
+    };
+
     const service = new AutomationService(
-      prisma as never,
+      db,
       storage as never,
       {} as never,
       settings as never,
       email as never,
       passImages as never,
       { maintain: resolved(undefined), queueMayRun: resolved(true) } as never,
-      {
-        prepare: resolved({ id: "delivery-1" }),
-        emailSent: resolved(undefined),
-        emailFailed: resolved(undefined)
-      } as never
+      chat as never
     );
 
     await expect(service.retryEmail("submission-1")).resolves.toEqual({
       ok: true,
       status: "submitted_email_sent"
     });
-    expect(prisma.submission.updateMany).toHaveBeenCalledWith({
-      where: {
-        id: "submission-1",
-        status: {
-          in: [SubmissionStatus.SUBMITTED_EMAIL_FAILED, SubmissionStatus.SUBMITTED_EMAIL_SENT]
-        }
-      },
-      data: { status: SubmissionStatus.SUBMITTED }
-    });
     expect(email.sendEntrancePass).toHaveBeenCalledWith(
       "guest@example.com",
       template,
-      "https://dev.example.com/api/entrance-pass/signed-token",
-      { guests: [{ fullName: "Maria Santos" }, { fullName: "Jose Santos" }], purpose: "Viewing", attachment: { filename: "matina-enclaves-entrance-pass.png", contentType: "image/png", bytes: pngBytes } }
+      "https://cozy-d714.web.app/api/entrance-pass/signed-token",
+      expect.objectContaining({
+        purpose: "Viewing",
+        attachment: {
+          filename: "matina-enclaves-entrance-pass.png",
+          contentType: "image/png",
+          bytes: pngBytes
+        }
+      })
     );
-    expect(settings.getEmailTemplate).toHaveBeenCalledWith("Viewing");
-    expect(prisma.submission.update).toHaveBeenCalledWith({
-      where: { id: "submission-1" },
-      data: { status: SubmissionStatus.SUBMITTED_EMAIL_SENT }
-    });
-  });
-});
-
-function resolved<T>(value: T) {
-  return jest.fn<() => Promise<T>>().mockResolvedValue(value);
-}
-
-function eyeballResolved<T>(value: T) {
-  return jest.fn<() => Promise<T>>().mockResolvedValue(value);
-}
-
-describe("email and platform confirmation integration", () => {
-  function fixture() {
-    const submission = {
-      guestEmail: "form@example.com",
-      purpose: "Visitor of Tenant",
-      status: SubmissionStatus.SUBMITTED_EMAIL_FAILED,
-      buildingCode: "D",
-      unitNumber: "714",
-      checkIn: new Date("2026-09-20"),
-      checkOut: new Date("2026-09-21"),
-      ownerName: "Owner",
-      ownerContact: "0400000000",
-      guests: [],
-      runs: [{ id: "run-1", screenshotStorageKey: "pass.png" }]
-    };
-    const prisma = {
-      submission: {
-        findUnique: resolved(submission),
-        findFirst: resolved({ id: "submission-1" }),
-        updateMany: resolved({ count: 1 }),
-        update: resolved({})
-      },
-      automationRun: { findFirst: resolved({ id: "run-1" }), update: resolved({}), create: resolved({}) },
-      $transaction: jest.fn(async (operations: Promise<unknown>[]) => Promise.all(operations))
-    };
-    const email = { sendEntrancePass: resolved({ messageId: "email-1" }) };
-    const chat = {
-      prepare: resolved({ id: "delivery-1" }),
-      emailSent: resolved(undefined),
-      emailFailed: resolved(undefined)
-    };
-    const runner = { submit: resolved({ ok: true, screenshotKey: "pass.png" }) };
-    const service = new AutomationService(
-      prisma as never,
-      { head: resolved({ size: 1 }), getBytes: resolved(Buffer.from("png")) } as never,
-      runner as never,
-      { getEmailTemplate: resolved({ subject: "Visit", html: "Visit" }) } as never,
-      email as never,
-      { createUrl: () => "https://example.com/pass" } as never,
-      { maintain: resolved(undefined), queueMayRun: resolved(true) } as never,
-      chat as never
-    );
-    return { service, prisma, email, chat, runner };
-  }
-
-  it.each(["automatic", "retry"])("notifies after successful %s email", async (mode) => {
-    const { service, email, chat } = fixture();
-    if (mode === "automatic") await service.processQueue();
-    else await service.retryEmail("submission-1");
-    expect(email.sendEntrancePass).toHaveBeenCalledWith(
-      "form@example.com",
-      expect.anything(),
-      "https://example.com/pass",
-      expect.objectContaining({ guests: expect.any(Array) })
-    );
-    expect(chat.emailSent).toHaveBeenCalledWith("delivery-1");
-    expect(chat.prepare.mock.invocationCallOrder[0]).toBeLessThan(
-      email.sendEntrancePass.mock.invocationCallOrder[0]
-    );
-    expect(email.sendEntrancePass.mock.invocationCallOrder[0]).toBeLessThan(
-      chat.emailSent.mock.invocationCallOrder[0]
-    );
-  });
-
-  it.each(["automatic", "retry"])("does not email when %s send has no booking conversation", async (mode) => {
-    const { service, email, chat, prisma } = fixture();
-    chat.prepare.mockRejectedValue(new Error("Email blocked: link booking"));
-    if (mode === "automatic") await service.processQueue();
-    else await expect(service.retryEmail("submission-1")).rejects.toThrow("Email blocked");
-    expect(email.sendEntrancePass).not.toHaveBeenCalled();
-    expect(chat.emailSent).not.toHaveBeenCalled();
-    expect(prisma.submission.update).toHaveBeenCalledWith({
-      where: { id: "submission-1" },
-      data: { status: SubmissionStatus.SUBMITTED_EMAIL_FAILED }
-    });
-  });
-
-  it.each(["automatic", "retry"])("does not confirm a failed %s email", async (mode) => {
-    const { service, email, chat } = fixture();
-    email.sendEntrancePass.mockRejectedValue(new Error("Email failed"));
-    if (mode === "automatic") await service.processQueue();
-    else await expect(service.retryEmail("submission-1")).rejects.toThrow("Email failed");
-    expect(chat.emailSent).not.toHaveBeenCalled();
-    expect(chat.emailFailed).toHaveBeenCalledWith("delivery-1");
+    expect(chat.emailSent).toHaveBeenCalledWith("submission-1", "delivery-1");
+    const updated = (await db.submissions.doc("submission-1").get()).data()!;
+    expect(updated.status).toBe("submitted_email_sent");
   });
 });

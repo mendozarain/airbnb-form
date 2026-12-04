@@ -1,11 +1,10 @@
-import { ConflictException, Injectable, Optional } from "@nestjs/common";
-import { SubmissionStatus } from "../generated/prisma/enums.js";
-import { JobDispatcher } from "../jobs/job.dispatcher.js";
-import { PrismaService } from "../prisma/prisma.service.js";
-import { EmailService } from "../automation/email.service.js";
+import { conflict } from "../common/errors.js";
+import type { FirestoreDb } from "../db/firestore.js";
+import type { JobDispatcher } from "../jobs/job.dispatcher.js";
+import type { EmailService } from "../automation/email.service.js";
 import { numberedSteps, renderAlertEmail } from "../automation/email-layout.js";
-import { BrowserUseClient, expectedGoogleAccount, sanitizeBrowserUseError } from "./browser-use.client.js";
-import { GoogleSessionService } from "./google-session.service.js";
+import { type BrowserUseClient, expectedGoogleAccount, sanitizeBrowserUseError } from "./browser-use.client.js";
+import type { GoogleSessionService } from "./google-session.service.js";
 
 const ENABLED_KEY = "google_auto_recovery_enabled";
 const STATE_KEY = "google_recovery_state";
@@ -39,22 +38,21 @@ type RecoveryClaim = StoredRecovery & {
   attemptId: string;
 };
 
-@Injectable()
 export class GoogleSessionRecoveryService {
   constructor(
-    private readonly prisma: PrismaService,
+    private readonly db: FirestoreDb,
     private readonly browserUse: BrowserUseClient,
     private readonly google: GoogleSessionService,
     private readonly email: EmailService,
-    @Optional() private readonly jobs?: JobDispatcher
+    private readonly jobs?: JobDispatcher
   ) {}
 
   async status(): Promise<GoogleRecoveryState> {
     const [enabled, record] = await Promise.all([
       this.isEnabled(),
-      this.prisma.appSetting.findUnique({ where: { key: STATE_KEY } })
+      this.db.settings.doc(STATE_KEY).get()
     ]);
-    const state = parseRecovery(record?.value);
+    const state = parseRecovery(record.data()?.value);
     return {
       configured: this.browserUse.configured(),
       enabled,
@@ -70,21 +68,21 @@ export class GoogleSessionRecoveryService {
   }
 
   async isEnabled() {
-    const setting = await this.prisma.appSetting.findUnique({ where: { key: ENABLED_KEY } });
+    const setting = (await this.db.settings.doc(ENABLED_KEY).get()).data();
     return setting?.value === true;
   }
 
   async setEnabled(enabled: boolean) {
-    await this.prisma.appSetting.upsert({
-      where: { key: ENABLED_KEY },
-      create: { key: ENABLED_KEY, value: enabled },
-      update: { value: enabled }
+    await this.db.settings.doc(ENABLED_KEY).set({
+      key: ENABLED_KEY,
+      value: enabled,
+      updatedAt: new Date().toISOString()
     });
     return this.status();
   }
 
   async queueMayRun() {
-    const record = await this.prisma.appSetting.findUnique({ where: { key: STATE_KEY } });
+    const record = (await this.db.settings.doc(STATE_KEY).get()).data();
     const state = parseRecovery(record?.value);
     return (
       state.state === "idle" ||
@@ -94,7 +92,7 @@ export class GoogleSessionRecoveryService {
   }
 
   async maintain() {
-    const record = await this.prisma.appSetting.findUnique({ where: { key: STATE_KEY } });
+    const record = (await this.db.settings.doc(STATE_KEY).get()).data();
     const state = parseRecovery(record?.value);
     if (
       state.state === "manual_required" &&
@@ -150,7 +148,7 @@ export class GoogleSessionRecoveryService {
     try {
       const recovered = await this.browserUse.recoverGoogleSession(() => this.renewLease(claim.attemptId));
       if (recovered.accountEmail !== expectedGoogleAccount()) {
-        throw new Error(`Recovered session used the wrong Google account`);
+        throw new Error("Recovered session used the wrong Google account");
       }
       const independent = await this.google.verifyStorageState(recovered.storageState);
       if (!independent.health.valid || !independent.refreshed) {
@@ -179,31 +177,26 @@ export class GoogleSessionRecoveryService {
   async retry() {
     const state = await this.status();
     if (state.state === "recovering" && state.leaseUntil && new Date(state.leaseUntil) > new Date()) {
-      throw new ConflictException("Google recovery is already running");
+      throw conflict("Google recovery is already running");
     }
     return this.recoverIfNeeded("An administrator requested another recovery attempt.", true);
   }
 
   async markResolved(message = "Google session was verified manually.") {
     const now = new Date().toISOString();
-    await this.prisma.appSetting.upsert({
-      where: { key: STATE_KEY },
-      create: {
-        key: STATE_KEY,
-        value: asJson(idleState(now))
-      },
-      update: {
-        value: asJson({ ...idleState(now), resolution: message })
-      }
+    await this.db.settings.doc(STATE_KEY).set({
+      key: STATE_KEY,
+      value: stripUndefined({ ...idleState(now), resolution: message }),
+      updatedAt: now
     });
-    // Submissions held while the session was expired can run again.
     await this.jobs?.enqueue("automation.queue");
   }
 
   private async claimIncident(force: boolean): Promise<RecoveryClaim | null> {
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      const record = await this.prisma.appSetting.findUnique({ where: { key: STATE_KEY } });
-      const current = parseRecovery(record?.value);
+    const ref = this.db.settings.doc(STATE_KEY);
+    return this.db.firestore.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      const current = parseRecovery(snap.data()?.value);
       const leaseActive =
         current.state === "recovering" &&
         Boolean(current.leaseUntil) &&
@@ -220,40 +213,28 @@ export class GoogleSessionRecoveryService {
         leaseUntil: new Date(now.getTime() + LEASE_MS).toISOString(),
         alertDelivery: { attempts: 0 }
       };
-      if (record) {
-        const updated = await this.prisma.appSetting.updateMany({
-          where: { key: STATE_KEY, updatedAt: record.updatedAt },
-          data: { value: asJson(claimed) }
-        });
-        if (updated.count) return claimed;
-      } else {
-        try {
-          await this.prisma.appSetting.create({ data: { key: STATE_KEY, value: asJson(claimed) } });
-          return claimed;
-        } catch {
-          // Another worker created the lease. Re-read and honor it.
-        }
-      }
-    }
-    return null;
+      tx.set(ref, { key: STATE_KEY, value: stripUndefined(claimed), updatedAt: now.toISOString() });
+      return claimed;
+    });
   }
 
   private async renewLease(attemptId: string) {
-    const record = await this.prisma.appSetting.findUnique({ where: { key: STATE_KEY } });
-    const current = parseRecovery(record?.value);
-    if (!record || current.attemptId !== attemptId || current.state !== "recovering") {
-      throw new Error("Google recovery was superseded by another session check");
-    }
-    const updated = await this.prisma.appSetting.updateMany({
-      where: { key: STATE_KEY, updatedAt: record.updatedAt },
-      data: {
-        value: asJson({
+    const ref = this.db.settings.doc(STATE_KEY);
+    await this.db.firestore.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      const current = parseRecovery(snap.data()?.value);
+      if (!snap.exists || current.attemptId !== attemptId || current.state !== "recovering") {
+        throw new Error("Google recovery was superseded by another session check");
+      }
+      tx.set(ref, {
+        key: STATE_KEY,
+        value: stripUndefined({
           ...current,
           leaseUntil: new Date(Date.now() + LEASE_MS).toISOString()
-        })
-      }
+        }),
+        updatedAt: new Date().toISOString()
+      });
     });
-    if (!updated.count) throw new Error("Google recovery lease changed");
   }
 
   private async requireManual(
@@ -263,43 +244,37 @@ export class GoogleSessionRecoveryService {
     expectedAttemptId?: string
   ) {
     const safeError = sanitizeBrowserUseError(error);
-    const record = await this.prisma.appSetting.findUnique({ where: { key: STATE_KEY } });
-    const current = parseRecovery(record?.value);
-    if (expectedAttemptId && current.attemptId !== expectedAttemptId) return;
-    const sameIncident = current.incidentId === incidentId;
-    const next: StoredRecovery = {
-      state: "manual_required",
-      incidentId,
-      lastAttemptAt: current.lastAttemptAt ?? new Date().toISOString(),
-      lastSuccessAt: current.lastSuccessAt,
-      lastError: safeError,
-      alertDelivery: sameIncident ? current.alertDelivery : { attempts: 0 }
-    };
-    if (expectedAttemptId && record) {
-      const updated = await this.prisma.appSetting.updateMany({
-        where: { key: STATE_KEY, updatedAt: record.updatedAt },
-        data: { value: asJson(next) }
-      });
-      if (!updated.count) return;
-    } else {
-      await this.prisma.appSetting.upsert({
-        where: { key: STATE_KEY },
-        create: { key: STATE_KEY, value: asJson(next) },
-        update: { value: asJson(next) }
-      });
-    }
-    if (!next.alertDelivery.sentAt) await this.sendManualAlert(next, context);
+    const ref = this.db.settings.doc(STATE_KEY);
+    const next = await this.db.firestore.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      const current = parseRecovery(snap.data()?.value);
+      if (expectedAttemptId && current.attemptId !== expectedAttemptId) return null;
+      const sameIncident = current.incidentId === incidentId;
+      const value: StoredRecovery = {
+        state: "manual_required",
+        incidentId,
+        lastAttemptAt: current.lastAttemptAt ?? new Date().toISOString(),
+        lastSuccessAt: current.lastSuccessAt,
+        lastError: safeError,
+        alertDelivery: sameIncident ? current.alertDelivery : { attempts: 0 }
+      };
+      tx.set(ref, { key: STATE_KEY, value: stripUndefined(value), updatedAt: new Date().toISOString() });
+      return value;
+    });
+    if (next && !next.alertDelivery.sentAt) await this.sendManualAlert(next, context);
   }
 
   private async sendManualAlert(state: StoredRecovery, context?: string) {
-    const [recipientSetting, waiting] = await Promise.all([
-      this.prisma.appSetting.findUnique({ where: { key: AI_REVIEW_EMAIL_KEY } }),
-      this.prisma.submission.count({ where: { status: SubmissionStatus.QUEUED } })
+    const [recipientSnap, waitingSnap] = await Promise.all([
+      this.db.settings.doc(AI_REVIEW_EMAIL_KEY).get(),
+      this.db.submissions.where("status", "==", "queued").get()
     ]);
+    const rawRecipient = recipientSnap.data()?.value;
     const recipient =
-      typeof recipientSetting?.value === "string" && recipientSetting.value.trim()
-        ? recipientSetting.value.trim()
+      typeof rawRecipient === "string" && rawRecipient.trim()
+        ? rawRecipient.trim()
         : DEFAULT_AI_REVIEW_EMAIL;
+    const waiting = waitingSnap.size;
     const settingsUrl = `${process.env.PUBLIC_APP_URL?.replace(/\/$/, "") ?? ""}/admin/settings`;
     let lastError: string | undefined;
 
@@ -332,12 +307,16 @@ export class GoogleSessionRecoveryService {
   }
 
   private async updateAlert(incidentId: string, alertDelivery: StoredRecovery["alertDelivery"]) {
-    const record = await this.prisma.appSetting.findUnique({ where: { key: STATE_KEY } });
-    const current = parseRecovery(record?.value);
-    if (!record || current.incidentId !== incidentId) return;
-    await this.prisma.appSetting.updateMany({
-      where: { key: STATE_KEY, updatedAt: record.updatedAt },
-      data: { value: asJson({ ...current, alertDelivery }) }
+    const ref = this.db.settings.doc(STATE_KEY);
+    await this.db.firestore.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      const current = parseRecovery(snap.data()?.value);
+      if (!snap.exists || current.incidentId !== incidentId) return;
+      tx.set(ref, {
+        key: STATE_KEY,
+        value: stripUndefined({ ...current, alertDelivery }),
+        updatedAt: new Date().toISOString()
+      });
     });
   }
 }
@@ -360,11 +339,7 @@ function parseRecovery(value: unknown): StoredRecovery {
 }
 
 function idleState(now: string): StoredRecovery {
-  return {
-    state: "idle",
-    lastSuccessAt: now,
-    alertDelivery: { attempts: 0 }
-  };
+  return { state: "idle", lastSuccessAt: now, alertDelivery: { attempts: 0 } };
 }
 
 function manualRecoveryEmail(input: {
@@ -403,6 +378,6 @@ function delay(milliseconds: number) {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
-function asJson(value: unknown): never {
-  return JSON.parse(JSON.stringify(value)) as never;
+function stripUndefined<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
 }

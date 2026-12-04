@@ -1,5 +1,4 @@
 import { Storage, type File } from "@google-cloud/storage";
-import { Injectable } from "@nestjs/common";
 import { Readable } from "node:stream";
 import { requiredEnv } from "../config/env.js";
 
@@ -14,7 +13,6 @@ export type StoredObject = {
   ContentLength?: number;
 };
 
-@Injectable()
 export class StorageService {
   private readonly bucketName =
     process.env.GCS_BUCKET?.trim() || process.env.S3_BUCKET?.trim() || requiredEnv("GCS_BUCKET");

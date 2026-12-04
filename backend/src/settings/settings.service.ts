@@ -1,13 +1,13 @@
-import { BadRequestException, Injectable } from "@nestjs/common";
 import type { EmailTemplate, EmailTemplateKind, EmailTemplateSet, Purpose } from "@cozy-d-714/shared";
-import { PrismaService } from "../prisma/prisma.service.js";
+import { badRequest } from "../common/errors.js";
+import type { FirestoreDb } from "../db/firestore.js";
 import {
   DEFAULT_EMAIL_TEMPLATE,
   DEFAULT_VISITOR_VIEWING_EMAIL_TEMPLATE,
-  EmailService
+  type EmailService
 } from "../automation/email.service.js";
-import { GoogleSessionService } from "./google-session.service.js";
-import { GoogleSessionRecoveryService } from "./google-session-recovery.service.js";
+import type { GoogleSessionService } from "./google-session.service.js";
+import type { GoogleSessionRecoveryService } from "./google-session-recovery.service.js";
 
 const TEMPLATE_KEYS: Record<EmailTemplateKind, string> = {
   tenant: "email_template_tenant",
@@ -17,7 +17,7 @@ const LEGACY_TENANT_TEMPLATE_KEY = "email_template";
 const AUTO_QUEUE_KEY = "auto_queue";
 const AI_ID_CHECK_KEY = "ai_id_check_enabled";
 const AI_REVIEW_EMAIL_KEY = "ai_review_email";
-// Google AI Studio (Gemini API) model for guest ID verification.
+
 export const AI_REVIEW_MODEL = "gemini-3.1-flash-lite";
 export const DEFAULT_AI_REVIEW_EMAIL = "mendozarhainne@gmail.com";
 
@@ -25,10 +25,9 @@ export function emailTemplateKindForPurpose(purpose: Purpose): EmailTemplateKind
   return purpose === "Tenant" ? "tenant" : "visitorViewing";
 }
 
-@Injectable()
 export class SettingsService {
   constructor(
-    private readonly prisma: PrismaService,
+    private readonly db: FirestoreDb,
     private readonly google: GoogleSessionService,
     private readonly email: EmailService,
     private readonly googleRecovery: GoogleSessionRecoveryService
@@ -57,48 +56,48 @@ export class SettingsService {
   }
 
   async isAutoQueueEnabled() {
-    const setting = await this.prisma.appSetting.findUnique({ where: { key: AUTO_QUEUE_KEY } });
-    return setting?.value !== false;
+    const snap = await this.db.settings.doc(AUTO_QUEUE_KEY).get();
+    return snap.data()?.value !== false;
   }
 
   async setAutoQueue(enabled: boolean) {
-    await this.prisma.appSetting.upsert({
-      where: { key: AUTO_QUEUE_KEY },
-      create: { key: AUTO_QUEUE_KEY, value: enabled },
-      update: { value: enabled }
+    await this.db.settings.doc(AUTO_QUEUE_KEY).set({
+      key: AUTO_QUEUE_KEY,
+      value: enabled,
+      updatedAt: new Date().toISOString()
     });
     return { autoQueue: enabled };
   }
 
   async isAiIdCheckEnabled() {
-    const setting = await this.prisma.appSetting.findUnique({ where: { key: AI_ID_CHECK_KEY } });
-    return setting?.value !== false;
+    const snap = await this.db.settings.doc(AI_ID_CHECK_KEY).get();
+    return snap.data()?.value !== false;
   }
 
   async getAiReviewEmail() {
-    const setting = await this.prisma.appSetting.findUnique({ where: { key: AI_REVIEW_EMAIL_KEY } });
-    return typeof setting?.value === "string" && setting.value.trim()
-      ? setting.value.trim()
-      : DEFAULT_AI_REVIEW_EMAIL;
+    const snap = await this.db.settings.doc(AI_REVIEW_EMAIL_KEY).get();
+    const val = snap.data()?.value;
+    return typeof val === "string" && val.trim() ? val.trim() : DEFAULT_AI_REVIEW_EMAIL;
   }
 
   async setAiIdCheck(enabled: boolean, rawReviewEmail: string) {
     const reviewEmail = rawReviewEmail.trim().toLowerCase();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(reviewEmail)) {
-      throw new BadRequestException("A valid AI review email is required");
+      throw badRequest("A valid AI review email is required");
     }
-    await this.prisma.$transaction([
-      this.prisma.appSetting.upsert({
-        where: { key: AI_ID_CHECK_KEY },
-        create: { key: AI_ID_CHECK_KEY, value: enabled },
-        update: { value: enabled }
-      }),
-      this.prisma.appSetting.upsert({
-        where: { key: AI_REVIEW_EMAIL_KEY },
-        create: { key: AI_REVIEW_EMAIL_KEY, value: reviewEmail },
-        update: { value: reviewEmail }
-      })
-    ]);
+    const now = new Date().toISOString();
+    const batch = this.db.firestore.batch();
+    batch.set(this.db.settings.doc(AI_ID_CHECK_KEY), {
+      key: AI_ID_CHECK_KEY,
+      value: enabled,
+      updatedAt: now
+    });
+    batch.set(this.db.settings.doc(AI_REVIEW_EMAIL_KEY), {
+      key: AI_REVIEW_EMAIL_KEY,
+      value: reviewEmail,
+      updatedAt: now
+    });
+    await batch.commit();
     return {
       enabled,
       configured: Boolean(process.env.GCP_VERTEX_PROJECT?.trim() || process.env.GEMINI_API_KEY?.trim()),
@@ -109,15 +108,15 @@ export class SettingsService {
 
   async getEmailTemplates(): Promise<EmailTemplateSet> {
     const [tenant, legacyTenant, visitorViewing] = await Promise.all([
-      this.prisma.appSetting.findUnique({ where: { key: TEMPLATE_KEYS.tenant } }),
-      this.prisma.appSetting.findUnique({ where: { key: LEGACY_TENANT_TEMPLATE_KEY } }),
-      this.prisma.appSetting.findUnique({ where: { key: TEMPLATE_KEYS.visitorViewing } })
+      this.db.settings.doc(TEMPLATE_KEYS.tenant).get(),
+      this.db.settings.doc(LEGACY_TENANT_TEMPLATE_KEY).get(),
+      this.db.settings.doc(TEMPLATE_KEYS.visitorViewing).get()
     ]);
 
     return {
-      tenant: normaliseTemplate(tenant?.value ?? legacyTenant?.value, DEFAULT_EMAIL_TEMPLATE),
+      tenant: normaliseTemplate(tenant.data()?.value ?? legacyTenant.data()?.value, DEFAULT_EMAIL_TEMPLATE),
       visitorViewing: visitTemplate(
-        normaliseTemplate(visitorViewing?.value, DEFAULT_VISITOR_VIEWING_EMAIL_TEMPLATE)
+        normaliseTemplate(visitorViewing.data()?.value, DEFAULT_VISITOR_VIEWING_EMAIL_TEMPLATE)
       )
     };
   }
@@ -130,10 +129,10 @@ export class SettingsService {
   async saveEmailTemplateForKind(kind: EmailTemplateKind, template: EmailTemplate | null | undefined) {
     const validated = validateTemplate(template);
     const value = kind === "visitorViewing" ? visitTemplate(validated) : validated;
-    await this.prisma.appSetting.upsert({
-      where: { key: TEMPLATE_KEYS[kind] },
-      create: { key: TEMPLATE_KEYS[kind], value },
-      update: { value }
+    await this.db.settings.doc(TEMPLATE_KEYS[kind]).set({
+      key: TEMPLATE_KEYS[kind],
+      value,
+      updatedAt: new Date().toISOString()
     });
     return value;
   }
@@ -153,15 +152,13 @@ function normaliseTemplate(value: unknown, fallback: EmailTemplate): EmailTempla
 
 function validateTemplate(template: EmailTemplate | null | undefined): EmailTemplate {
   if (!template || typeof template.subject !== "string" || typeof template.html !== "string") {
-    throw new BadRequestException("Subject and HTML are required");
+    throw badRequest("Subject and HTML are required");
   }
   const subject = template.subject.trim();
   const html = template.html.trim();
-  if (!subject || !html) throw new BadRequestException("Subject and HTML are required");
-  if (subject.length > 180) {
-    throw new BadRequestException("Subject must be 180 characters or fewer");
-  }
-  if (html.length > 60000) throw new BadRequestException("HTML body is too large");
+  if (!subject || !html) throw badRequest("Subject and HTML are required");
+  if (subject.length > 180) throw badRequest("Subject must be 180 characters or fewer");
+  if (html.length > 60000) throw badRequest("HTML body is too large");
   return { subject, html };
 }
 

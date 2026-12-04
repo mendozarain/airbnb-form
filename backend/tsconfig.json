@@ -6,8 +6,6 @@
     "target": "ES2023",
     "declaration": true,
     "removeComments": true,
-    "emitDecoratorMetadata": true,
-    "experimentalDecorators": true,
     "outDir": "./dist",
     "baseUrl": "./",
     "incremental": true,
@@ -15,6 +13,6 @@
     "noImplicitAny": true,
     "isolatedModules": true
   },
-  "include": ["src", "scripts", "test", "prisma.config.ts"],
+  "include": ["src", "scripts", "test"],
   "exclude": ["node_modules", "dist"]
 }

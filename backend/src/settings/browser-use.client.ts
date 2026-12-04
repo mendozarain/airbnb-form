@@ -1,4 +1,3 @@
-import { Injectable } from "@nestjs/common";
 import { chromium } from "playwright";
 import { requiredEnv } from "../config/env.js";
 
@@ -28,7 +27,6 @@ export type RecoveredBrowserState = {
   accountEmail: string;
 };
 
-@Injectable()
 export class BrowserUseClient {
   configured() {
     return browserUseEnvNames().every((name) => Boolean(process.env[name]?.trim()));

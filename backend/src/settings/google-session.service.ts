@@ -1,9 +1,9 @@
-import { BadRequestException, Injectable } from "@nestjs/common";
 import { chromium } from "playwright";
+import { badRequest } from "../common/errors.js";
 import { requiredEnv } from "../config/env.js";
 import { chromiumLaunchOptions } from "../automation/browser-launch.js";
-import { PrismaService } from "../prisma/prisma.service.js";
-import { StorageService } from "../storage/storage.service.js";
+import type { FirestoreDb } from "../db/firestore.js";
+import type { StorageService } from "../storage/storage.service.js";
 import { expectedGoogleAccount } from "./browser-use.client.js";
 
 const LEGACY_STORAGE_KEY = "google/storage-state.json";
@@ -16,6 +16,7 @@ export type StorageState = {
   cookies: Array<Record<string, unknown>>;
   origins: Array<Record<string, unknown>>;
 };
+
 type SessionPointer = {
   key: string;
   version: string;
@@ -27,7 +28,7 @@ type SessionPointer = {
 export type SessionSnapshot = {
   state: StorageState;
   pointer: SessionPointer;
-  pointerUpdatedAt: Date | null;
+  pointerUpdatedAt: string | null;
 };
 
 export type SessionHealth = {
@@ -37,11 +38,10 @@ export type SessionHealth = {
   currentUrl?: string;
 };
 
-@Injectable()
 export class GoogleSessionService {
   constructor(
     private readonly storage: StorageService,
-    private readonly prisma: PrismaService
+    private readonly db: FirestoreDb
   ) {}
 
   async status() {
@@ -68,7 +68,8 @@ export class GoogleSessionService {
   }
 
   async loadStorageStateWithVersion(): Promise<SessionSnapshot | null> {
-    let record = await this.prisma.appSetting.findUnique({ where: { key: ACTIVE_POINTER_KEY } });
+    const ref = this.db.settings.doc(ACTIVE_POINTER_KEY);
+    let record = (await ref.get()).data();
     let pointer = parsePointer(record?.value);
     if (!pointer) {
       const legacy = await this.storage.head(LEGACY_STORAGE_KEY);
@@ -79,12 +80,12 @@ export class GoogleSessionService {
         savedAt: legacy.metadata.savedAt ?? legacy.lastModified?.toISOString() ?? new Date().toISOString(),
         source: "legacy"
       };
+      const now = new Date().toISOString();
       try {
-        record = await this.prisma.appSetting.create({
-          data: { key: ACTIVE_POINTER_KEY, value: pointer as never }
-        });
+        await ref.create({ key: ACTIVE_POINTER_KEY, value: pointer, updatedAt: now });
+        record = { key: ACTIVE_POINTER_KEY, value: pointer, updatedAt: now };
       } catch {
-        record = await this.prisma.appSetting.findUnique({ where: { key: ACTIVE_POINTER_KEY } });
+        record = (await ref.get()).data();
         pointer = parsePointer(record?.value) ?? pointer;
       }
     }
@@ -95,10 +96,10 @@ export class GoogleSessionService {
   async saveUpload(value: unknown) {
     assertStorageState(value);
     const pointer = await this.storeVersion(value, "manual");
-    await this.prisma.appSetting.upsert({
-      where: { key: PENDING_POINTER_KEY },
-      create: { key: PENDING_POINTER_KEY, value: pointer as never },
-      update: { value: pointer as never }
+    await this.db.settings.doc(PENDING_POINTER_KEY).set({
+      key: PENDING_POINTER_KEY,
+      value: pointer,
+      updatedAt: new Date().toISOString()
     });
     return {
       connected: Boolean(await this.loadStorageStateWithVersion()),
@@ -108,7 +109,7 @@ export class GoogleSessionService {
   }
 
   async check() {
-    const pendingRecord = await this.prisma.appSetting.findUnique({ where: { key: PENDING_POINTER_KEY } });
+    const pendingRecord = (await this.db.settings.doc(PENDING_POINTER_KEY).get()).data();
     const pending = parsePointer(pendingRecord?.value);
     const active = await this.loadStorageStateWithVersion();
     const pointer = pending ?? active?.pointer;
@@ -212,35 +213,36 @@ export class GoogleSessionService {
   private async promotePointer(
     pointer: SessionPointer,
     active: SessionSnapshot | null,
-    pendingUpdatedAt: Date
+    pendingUpdatedAt: string
   ) {
     const promoted = await this.compareAndSwapActive(pointer, active);
     if (!promoted) {
       await this.storage.delete(pointer.key).catch(() => undefined);
       return false;
     }
-    await this.prisma.appSetting.deleteMany({
-      where: { key: PENDING_POINTER_KEY, updatedAt: pendingUpdatedAt }
+    const pendingRef = this.db.settings.doc(PENDING_POINTER_KEY);
+    await this.db.firestore.runTransaction(async (tx) => {
+      const snap = await tx.get(pendingRef);
+      if (snap.data()?.updatedAt === pendingUpdatedAt) {
+        tx.delete(pendingRef);
+      }
     });
     return true;
   }
 
   private async compareAndSwapActive(pointer: SessionPointer, expected: SessionSnapshot | null) {
-    if (expected?.pointerUpdatedAt) {
-      const updated = await this.prisma.appSetting.updateMany({
-        where: { key: ACTIVE_POINTER_KEY, updatedAt: expected.pointerUpdatedAt },
-        data: { value: pointer as never }
-      });
-      return updated.count === 1;
-    }
-    try {
-      await this.prisma.appSetting.create({
-        data: { key: ACTIVE_POINTER_KEY, value: pointer as never }
-      });
+    const ref = this.db.settings.doc(ACTIVE_POINTER_KEY);
+    return this.db.firestore.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      const current = snap.data();
+      if (expected?.pointerUpdatedAt) {
+        if (!current || current.updatedAt !== expected.pointerUpdatedAt) return false;
+      } else if (current) {
+        return false;
+      }
+      tx.set(ref, { key: ACTIVE_POINTER_KEY, value: pointer, updatedAt: new Date().toISOString() });
       return true;
-    } catch {
-      return false;
-    }
+    });
   }
 
   private async storeVersion(value: StorageState, source: SessionPointer["source"], accountEmail?: string) {
@@ -261,7 +263,7 @@ export class GoogleSessionService {
   }
 
   private async readPointer(key: string) {
-    const setting = await this.prisma.appSetting.findUnique({ where: { key } });
+    const setting = (await this.db.settings.doc(key).get()).data();
     return parsePointer(setting?.value);
   }
 
@@ -303,10 +305,9 @@ function parsePointer(value: unknown): SessionPointer | null {
 }
 
 function assertStorageState(value: unknown): asserts value is StorageState {
-  if (!value || typeof value !== "object")
-    throw new BadRequestException("Upload valid Playwright storage-state JSON");
+  if (!value || typeof value !== "object") throw badRequest("Upload valid Playwright storage-state JSON");
   const state = value as Partial<StorageState>;
   if (!Array.isArray(state.cookies) || !Array.isArray(state.origins)) {
-    throw new BadRequestException("This file is not Playwright storage-state JSON");
+    throw badRequest("This file is not Playwright storage-state JSON");
   }
 }

@@ -1,4 +1,3 @@
-import { Injectable } from "@nestjs/common";
 import { chromium } from "playwright";
 import { Buffer } from "node:buffer";
 import type { BuildingCode, Purpose } from "@cozy-d-714/shared";
@@ -84,7 +83,6 @@ export class GoogleFormLayoutChangedError extends Error {
   }
 }
 
-@Injectable()
 export class GoogleFormRunner {
   constructor(
     private readonly storage: StorageService,

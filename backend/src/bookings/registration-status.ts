@@ -4,14 +4,14 @@ export type BookingRegistrationState = "needs_registration" | "pending" | "revie
 
 type RegistrationInvite = {
   status: string;
-  expiresAt: Date;
-  revokedAt: Date | null;
+  expiresAt: Date | string;
+  revokedAt: Date | string | null;
   submission: { status: string } | null;
 };
 
 export function bookingRegistrationStatus(
   invites: RegistrationInvite[],
-  checkOut: Date,
+  checkOut: Date | string,
   now = new Date(),
   timeZone = "Asia/Manila"
 ): BookingRegistrationState {
@@ -43,12 +43,23 @@ export function bookingRegistrationStatus(
     return "review";
   }
   if (statuses.includes("rejected")) return "rejected";
-  if (invites.some((invite) => invite.status === "OPEN" && !invite.revokedAt && invite.expiresAt > now)) {
+  if (
+    invites.some(
+      (invite) =>
+        invite.status.toLowerCase() === "open" &&
+        !invite.revokedAt &&
+        toDate(invite.expiresAt) > now
+    )
+  ) {
     return "pending";
   }
   return "needs_registration";
 }
 
-function dateOnly(value: Date) {
-  return value.toISOString().slice(0, 10);
+function dateOnly(value: Date | string) {
+  return typeof value === "string" ? value.slice(0, 10) : value.toISOString().slice(0, 10);
+}
+
+function toDate(value: Date | string) {
+  return typeof value === "string" ? new Date(value) : value;
 }

@@ -1,9 +1,6 @@
 import type {
-  AirbnbPricingRules,
-  AirbnbPricingRulesPatch,
   BookingDetail,
   BookingSummary,
-  CalendarMonth,
   CreateBookingInviteInput,
   CreateInviteInput,
   EmailTemplate,
@@ -12,15 +9,12 @@ import type {
   GuestSubmission,
   HostexAutomationStatus,
   InviteSummary,
-  PricingConfig,
-  PricingPreview,
-  PricingRun,
-  PricingSettings,
   PublicInvite,
   SettingsStatus,
   SubmissionDetail,
   SubmissionSummary
 } from "@cozy-d-714/shared";
+import { getAuthToken } from "./auth-client";
 
 export const api = {
   me: () => request<{ admin: { id: string; email: string; name: string } }>("/api/admin/me"),
@@ -51,10 +45,7 @@ export const api = {
   createBookingInvite: (bookingId: string, body: CreateBookingInviteInput) =>
     request<{ inviteId: string; guestUrl: string; expiresAt: string }>(
       `/api/admin/bookings/${bookingId}/invites`,
-      {
-        method: "POST",
-        body
-      }
+      { method: "POST", body }
     ),
   sendBookingInvite: (inviteId: string, allowUnknownDuplicate = false) =>
     request<{ status: string }>(`/api/admin/bookings/invites/${inviteId}/send`, {
@@ -160,34 +151,7 @@ export const api = {
     ),
   uploadFile: (token: string, file: File) => uploadToStorage(`/api/invites/${token}/files/presign`, file),
   uploadGoogleState: (file: File) =>
-    upload<{ connected: boolean }>("/api/admin/settings/google-session/upload", "storageState", file),
-  getCalendar: (start: string, end: string) =>
-    request<CalendarMonth>(
-      `/api/admin/calendar?start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}`
-    ),
-  syncCalendar: (start: string, end: string) =>
-    runJob<{ ok: true; days: number; syncedAt: string }>("/api/admin/calendar/sync", { start, end }),
-  getPricingSettings: () => request<PricingSettings>("/api/admin/pricing/settings"),
-  getAirbnbPricingSettings: () => request<AirbnbPricingRules>("/api/admin/pricing/airbnb-settings"),
-  updateAirbnbPricingSettings: (body: AirbnbPricingRulesPatch) =>
-    request<AirbnbPricingRules>("/api/admin/pricing/airbnb-settings", {
-      method: "PATCH",
-      body
-    }),
-  updatePricingSettings: (version: number, config: PricingConfig) =>
-    request<PricingSettings>("/api/admin/pricing/settings", { method: "PUT", body: { version, config } }),
-  setPricingAutomation: (enabled: boolean) =>
-    request<PricingSettings>("/api/admin/pricing/automation", { method: "POST", body: { enabled } }),
-  previewPricing: () => request<PricingPreview>("/api/admin/pricing/preview", { method: "POST" }),
-  applyPricing: (id: string) => runJob<{ run: PricingPreview }>(`/api/admin/pricing/runs/${id}/apply`),
-  retryPricingListing: (runId: string, submissionId: string) =>
-    request<{ run: PricingRun }>(`/api/admin/pricing/runs/${runId}/submissions/${submissionId}/retry`, {
-      method: "POST",
-      body: { confirm: true }
-    }),
-  listPricingRuns: () => request<{ runs: PricingRun[] }>("/api/admin/pricing/runs"),
-  exportPricingRun: (id: string) =>
-    request<{ filename: string; csv: string }>(`/api/admin/pricing/runs/${id}/export`)
+    upload<{ connected: boolean }>("/api/admin/settings/google-session/upload", "storageState", file)
 };
 
 function queryString(params: Record<string, string | undefined>) {
@@ -197,12 +161,21 @@ function queryString(params: Record<string, string | undefined>) {
   return result ? `?${result}` : "";
 }
 
+async function authHeaders(path: string): Promise<Record<string, string>> {
+  if (!path.startsWith("/api/admin")) return {};
+  const token = await getAuthToken();
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
 async function request<T>(path: string, options: { method?: string; body?: unknown } = {}): Promise<T> {
+  const headers: Record<string, string> = {
+    ...(await authHeaders(path)),
+    ...(options.body === undefined ? {} : { "Content-Type": "application/json" })
+  };
   const response = await fetch(path, {
     method: options.method ?? "GET",
-    credentials: "include",
     cache: "no-store",
-    headers: options.body === undefined ? undefined : { "Content-Type": "application/json" },
+    headers,
     body: options.body === undefined ? undefined : JSON.stringify(options.body)
   });
   return read<T>(response);
@@ -218,8 +191,6 @@ type BackgroundJob = {
 const JOB_POLL_MS = 2000;
 const JOB_TIMEOUT_MS = 15 * 60_000;
 
-// Long admin actions run in the background on the server (API requests are cut off after about 30 seconds).
-// This starts one and resolves with its result, so callers can await it like any other request.
 async function runJob<T>(path: string, body?: unknown): Promise<T> {
   const started = await request<{ jobId: string }>(path, { method: "POST", body });
   const deadline = Date.now() + JOB_TIMEOUT_MS;
@@ -249,7 +220,6 @@ function contentTypeOf(file: File) {
   );
 }
 
-// Files go straight to S3 with a short-lived signed URL; the API only authorizes the upload.
 async function uploadToStorage(presignPath: string, file: File) {
   const contentType = contentTypeOf(file);
   const presigned = await request<{
@@ -271,7 +241,13 @@ async function uploadToStorage(presignPath: string, file: File) {
 async function upload<T>(path: string, field: string, file: File): Promise<T> {
   const form = new FormData();
   form.append(field, file);
-  return read<T>(await fetch(path, { method: "POST", credentials: "include", body: form }));
+  return read<T>(
+    await fetch(path, {
+      method: "POST",
+      headers: await authHeaders(path),
+      body: form
+    })
+  );
 }
 
 async function read<T>(response: Response): Promise<T> {

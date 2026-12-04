@@ -6,7 +6,6 @@ import type {
   EmailTemplateKind,
   EmailTemplateSet,
   HostexAutomationStatus,
-  PricingSettings,
   SettingsStatus
 } from "@cozy-d-714/shared";
 import { PageHeader } from "@/components/page-header";
@@ -28,7 +27,6 @@ const EMPTY_TEMPLATES: EmailTemplateSet = {
 export function SettingsPage() {
   const [status, setStatus] = useState<SettingsStatus | null>(null);
   const [hostex, setHostex] = useState<HostexAutomationStatus | null>(null);
-  const [pricing, setPricing] = useState<PricingSettings | null>(null);
   const [templates, setTemplates] = useState<EmailTemplateSet>(EMPTY_TEMPLATES);
   const [savedTemplates, setSavedTemplates] = useState<EmailTemplateSet>(EMPTY_TEMPLATES);
   const [activeTemplate, setActiveTemplate] = useState<EmailTemplateKind>("tenant");
@@ -39,16 +37,14 @@ export function SettingsPage() {
   const refresh = useCallback(async () => {
     setLoading(true);
     try {
-      const [nextStatus, email, nextHostex, nextPricing] = await Promise.all([
+      const [nextStatus, email, nextHostex] = await Promise.all([
         api.getSettings(),
         api.getEmailTemplates(),
-        api.getHostexStatus(),
-        api.getPricingSettings()
+        api.getHostexStatus()
       ]);
       setStatus(nextStatus);
       setAiReviewEmail(nextStatus.aiIdCheck.reviewEmail);
       setHostex(nextHostex);
-      setPricing(nextPricing);
       setTemplates(email.templates);
       setSavedTemplates(email.templates);
     } catch (error) {
@@ -155,21 +151,9 @@ export function SettingsPage() {
                 : "Waiting for the first verified Hostex event."
             }
           />
-          <Connection
-            title="Pricing scheduler"
-            connected={Boolean(pricing?.automationAvailable && pricing.automationOn)}
-            detail={
-              !pricing?.automationAvailable
-                ? "Automatic pricing switch is off."
-                : pricing.automationOn
-                  ? "Daily 8:00 AM Manila run is enabled."
-                  : "Available but paused in the database."
-            }
-          />
         </div>
         <div className="flex flex-wrap gap-2 text-xs text-ink-muted">
           <Badge>Guest messages: {hostex?.automationEnabled ? "enabled" : "off"}</Badge>
-          <Badge>Pricing rules: v{pricing?.version ?? "—"}</Badge>
         </div>
         <div className="flex flex-wrap gap-2">
           <label className="inline-flex">

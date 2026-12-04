@@ -1,4 +1,4 @@
-import { BarChart3, CalendarDays, ClipboardList, Home, LogOut, Settings } from "lucide-react";
+import { ClipboardList, Home, LogOut, Settings } from "lucide-react";
 import { Link, Navigate, Outlet, useLocation } from "react-router-dom";
 import { authClient } from "@/lib/auth-client";
 import { Button } from "@/components/ui/button";
@@ -7,9 +7,7 @@ import { cn } from "@/lib/utils";
 
 const navigation = [
   { to: "/admin", label: "Overview", icon: Home, exact: true },
-  { to: "/admin/calendar", label: "Calendar", icon: CalendarDays, exact: false },
   { to: "/admin/registrations", label: "Registrations", icon: ClipboardList, exact: false },
-  { to: "/admin/pricing", label: "Pricing", icon: BarChart3, exact: false },
   { to: "/admin/settings", label: "Settings", icon: Settings, exact: false }
 ] as const;
 
@@ -24,14 +22,10 @@ export function AdminLayout() {
     );
   if (!session.data) return <Navigate to="/sign-in" replace state={{ from: location.pathname }} />;
 
-  const signOut = () =>
-    authClient.signOut({
-      fetchOptions: {
-        onSuccess: () => {
-          window.location.href = "/sign-in";
-        }
-      }
-    });
+  const signOut = async () => {
+    await authClient.signOut();
+    window.location.href = "/sign-in";
+  };
 
   return (
     <div className="min-h-screen bg-surface">
@@ -69,7 +63,7 @@ export function AdminLayout() {
           </nav>
 
           <div className="ml-auto lg:ml-4">
-            <Button variant="secondary" size="sm" aria-label="Sign out" onClick={signOut}>
+            <Button variant="secondary" size="sm" aria-label="Sign out" onClick={() => void signOut()}>
               <LogOut className="size-4" />
               <span className="hidden lg:inline">Sign out</span>
             </Button>
@@ -83,7 +77,7 @@ export function AdminLayout() {
 
       <nav
         aria-label="Main"
-        className="fixed inset-x-3 bottom-[max(.75rem,env(safe-area-inset-bottom))] z-30 grid grid-cols-5 gap-1 rounded-full bg-surface-raised p-1.5 shadow-float lg:hidden"
+        className="fixed inset-x-3 bottom-[max(.75rem,env(safe-area-inset-bottom))] z-30 grid grid-cols-3 gap-1 rounded-full bg-surface-raised p-1.5 shadow-float lg:hidden"
       >
         {navigation.map((item) => {
           const active = isActive(item, location.pathname);
@@ -110,6 +104,11 @@ export function AdminLayout() {
 
 function isActive(item: (typeof navigation)[number], pathname: string) {
   if (item.exact) return pathname === item.to;
-  if (item.to === "/admin/registrations" && pathname.startsWith("/admin/bookings/")) return true;
+  if (
+    item.to === "/admin/registrations" &&
+    (pathname.startsWith("/admin/bookings/") || pathname.startsWith("/admin/submissions/"))
+  ) {
+    return true;
+  }
   return pathname.startsWith(item.to);
 }

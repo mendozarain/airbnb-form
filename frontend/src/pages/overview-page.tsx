@@ -1,7 +1,7 @@
 import { CalendarCheck, CalendarX2, CircleCheck, Clock3, RefreshCw, Webhook } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
-import type { BookingSummary, HostexAutomationStatus, PricingRun } from "@cozy-d-714/shared";
+import type { BookingSummary, HostexAutomationStatus } from "@cozy-d-714/shared";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -18,7 +18,6 @@ import { channelLabel, formatDate, registrationTone, statusLabel } from "@/lib/d
 export function OverviewPage() {
   const [bookings, setBookings] = useState<BookingSummary[]>([]);
   const [hostex, setHostex] = useState<HostexAutomationStatus | null>(null);
-  const [pricingRun, setPricingRun] = useState<PricingRun | null>(null);
   const [loading, setLoading] = useState(true);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -29,14 +28,12 @@ export function OverviewPage() {
     const today = new Date().toISOString().slice(0, 10);
     const end = new Date(Date.now() + 365 * 86_400_000).toISOString().slice(0, 10);
     try {
-      const [bookingResult, hostexStatus, pricing] = await Promise.all([
+      const [bookingResult, hostexStatus] = await Promise.all([
         api.listBookings({ start: today, end, status: "accepted" }),
-        api.getHostexStatus(),
-        api.listPricingRuns()
+        api.getHostexStatus()
       ]);
       setBookings(bookingResult.bookings);
       setHostex(hostexStatus);
-      setPricingRun(pricing.runs[0] ?? null);
       setLoaded(true);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not load the overview");
@@ -65,7 +62,7 @@ export function OverviewPage() {
     <div className="space-y-6">
       <PageHeader
         title="Operations overview"
-        description="Bookings, guest registrations, messaging, and pricing in one place."
+        description="Bookings, guest registrations, and messaging in one place."
       />
 
       {error && !loaded ? (
@@ -183,12 +180,6 @@ export function OverviewPage() {
                   label="Guest messages"
                   value={hostex?.automationEnabled ? "Automatic" : "Paused"}
                   good={Boolean(hostex?.automationEnabled)}
-                />
-                <StatusLine
-                  icon={Clock3}
-                  label="Last pricing run"
-                  value={pricingRun ? statusLabel(pricingRun.status) : "No run yet"}
-                  good={pricingRun?.status === "submitted"}
                 />
               </CardBody>
             </Card>

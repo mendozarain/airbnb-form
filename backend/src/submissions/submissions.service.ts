@@ -1,57 +1,83 @@
-import { ConflictException, Injectable, NotFoundException, Optional } from "@nestjs/common";
-import { guestRequiresId, type UpdateSubmissionInput } from "@cozy-d-714/shared";
-import { AuditService, type AuditActor } from "../audit/audit.service.js";
-import { SubmissionStatus } from "../generated/prisma/enums.js";
-import { JobDispatcher } from "../jobs/job.dispatcher.js";
-import { PrismaService } from "../prisma/prisma.service.js";
-import { StorageService } from "../storage/storage.service.js";
-import { AI_REVIEW_MODEL, SettingsService } from "../settings/settings.service.js";
+import { randomUUID } from "node:crypto";
+import {
+  guestRequiresId,
+  SUBMISSION_STATUSES,
+  type SubmissionStatus,
+  type UpdateSubmissionInput
+} from "@cozy-d-714/shared";
+import type { AuditActor, AuditService } from "../audit/audit.service.js";
+import { conflict, notFound } from "../common/errors.js";
 import { deleteAfterIso, safeFileName, uploadKey, type UploadRequest } from "../common/upload.js";
+import type { FirestoreDb } from "../db/firestore.js";
+import type { GuestEmbedded, GuestFileEmbedded } from "../db/types.js";
+import type { JobDispatcher } from "../jobs/job.dispatcher.js";
+import { AI_REVIEW_MODEL, type SettingsService } from "../settings/settings.service.js";
+import type { StorageService } from "../storage/storage.service.js";
 
-@Injectable()
 export class SubmissionsService {
   constructor(
-    private readonly prisma: PrismaService,
+    private readonly db: FirestoreDb,
     private readonly storage: StorageService,
     private readonly audit: AuditService,
     private readonly settings: SettingsService,
-    @Optional() private readonly jobs?: JobDispatcher
+    private readonly jobs?: JobDispatcher
   ) {}
 
   async list(filter?: string) {
-    const statuses = statusesFor(filter);
-    const submissions = await this.prisma.submission.findMany({
-      where: { status: { in: statuses } },
-      orderBy: { createdAt: "desc" },
-      take: 50
-    });
+    const statuses = new Set(statusesFor(filter));
+    const snap = await this.db.submissions.orderBy("createdAt", "desc").limit(200).get();
+    const submissions = snap.docs
+      .map((doc) => doc.data())
+      .filter((s) => statuses.has(s.status))
+      .slice(0, 50);
 
     return {
       submissions: submissions.map((submission) => ({
         id: submission.id,
         guestEmail: submission.guestEmail,
-        checkIn: dateOnly(submission.checkIn),
-        checkOut: dateOnly(submission.checkOut),
-        status: submission.status.toLowerCase(),
-        createdAt: submission.createdAt.toISOString()
+        checkIn: submission.checkIn,
+        checkOut: submission.checkOut,
+        status: submission.status,
+        createdAt: submission.createdAt
       }))
     };
   }
 
   async get(id: string) {
-    const submission = await this.prisma.submission.findUnique({
-      where: { id },
-      include: {
-        guests: {
-          orderBy: { createdAt: "asc" },
-          include: { files: { orderBy: { createdAt: "asc" } } }
-        },
-        runs: { orderBy: { createdAt: "desc" }, take: 1 },
-        aiReview: true,
-        emailDeliveries: { orderBy: { createdAt: "desc" } }
-      }
-    });
-    if (!submission) throw new NotFoundException("Submission not found");
+    const submission = (await this.db.submissions.doc(id).get()).data();
+    if (!submission) throw notFound("Submission not found");
+
+    const runs = [...(submission.runs ?? [])].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    const chatDeliveries = [...(submission.chatDeliveries ?? [])].sort((a, b) =>
+      b.createdAt.localeCompare(a.createdAt)
+    );
+    const guests = await Promise.all(
+      [...(submission.guests ?? [])]
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+        .map(async (guest) => ({
+          id: guest.id,
+          fullName: guest.fullName,
+          age: guest.age,
+          requiresId: guest.requiresId,
+          files: await Promise.all(
+            [...(guest.files ?? [])]
+              .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+              .map(async (file) => ({
+                id: file.id,
+                filename: file.filename,
+                contentType: file.contentType,
+                sizeBytes: file.sizeBytes,
+                url: await this.storage
+                  .presignGet(file.storageKey, {
+                    filename: file.filename,
+                    contentType: file.contentType,
+                    expiresInSeconds: 900
+                  })
+                  .catch(() => `/api/admin/files/${file.id}`)
+              }))
+          )
+        }))
+    );
 
     return {
       submission: {
@@ -59,54 +85,42 @@ export class SubmissionsService {
         guestEmail: submission.guestEmail,
         buildingCode: submission.buildingCode,
         unitNumber: submission.unitNumber,
-        checkIn: dateOnly(submission.checkIn),
-        checkOut: dateOnly(submission.checkOut),
+        checkIn: submission.checkIn,
+        checkOut: submission.checkOut,
         purpose: submission.purpose,
         ownerName: submission.ownerName,
         ownerContact: submission.ownerContact,
-        status: submission.status.toLowerCase(),
-        createdAt: submission.createdAt.toISOString(),
-        latestError: submission.runs[0]?.errorMessage ?? null,
-        chatDeliveries: submission.emailDeliveries.map((delivery) => ({
+        status: submission.status,
+        createdAt: submission.createdAt,
+        latestError: runs[0]?.errorMessage ?? null,
+        chatDeliveries: chatDeliveries.map((delivery) => ({
           id: delivery.id,
           status: delivery.status,
           message: delivery.message,
-          emailSentAt: delivery.emailSentAt?.toISOString() ?? null,
-          sentAt: delivery.sentAt?.toISOString() ?? null,
-          createdAt: delivery.createdAt.toISOString(),
+          emailSentAt: delivery.emailSentAt,
+          sentAt: delivery.sentAt,
+          createdAt: delivery.createdAt,
           lastError: delivery.lastError
         })),
         aiReview: submission.aiReview
           ? {
-              status: submission.aiReview.status.toLowerCase(),
+              status: submission.aiReview.status,
               model: submission.aiReview.model,
-              checkedAt: submission.aiReview.checkedAt?.toISOString() ?? null,
-              notificationSentAt: submission.aiReview.notificationSentAt?.toISOString() ?? null,
+              checkedAt: submission.aiReview.checkedAt,
+              notificationSentAt: submission.aiReview.notificationSentAt,
               notificationError: submission.aiReview.notificationError,
               error: submission.aiReview.error,
-              results: readAiResults(submission.aiReview.results)
+              results: Array.isArray(submission.aiReview.results) ? submission.aiReview.results : []
             }
           : null,
-        guests: submission.guests.map((guest) => ({
-          id: guest.id,
-          fullName: guest.fullName,
-          age: guest.age,
-          requiresId: guest.requiresId,
-          files: guest.files.map((file) => ({
-            id: file.id,
-            filename: file.filename,
-            contentType: file.contentType,
-            sizeBytes: file.sizeBytes,
-            url: `/api/admin/files/${file.id}`
-          }))
-        }))
+        guests
       }
     };
   }
 
   async presignEditUpload(id: string, request: UploadRequest) {
-    const submission = await this.prisma.submission.findUnique({ where: { id }, select: { status: true } });
-    if (!submission) throw new NotFoundException("Submission not found");
+    const submission = (await this.db.submissions.doc(id).get()).data();
+    if (!submission) throw notFound("Submission not found");
     ensureEditable(submission.status);
     const key = uploadKey(`admin-edits/${id}`, request.filename);
     const metadata = { originalName: safeFileName(request.filename), deleteAfter: deleteAfterIso() };
@@ -125,11 +139,9 @@ export class SubmissionsService {
   }
 
   async update(id: string, input: UpdateSubmissionInput, actor?: AuditActor) {
-    const submission = await this.prisma.submission.findUnique({
-      where: { id },
-      include: { invite: true, guests: { include: { files: true } } }
-    });
-    if (!submission) throw new NotFoundException("Submission not found");
+    const ref = this.db.submissions.doc(id);
+    const submission = (await ref.get()).data();
+    if (!submission) throw notFound("Submission not found");
     ensureEditable(submission.status);
 
     const aiIdCheck = await this.settings.isAiIdCheckEnabled();
@@ -140,98 +152,80 @@ export class SubmissionsService {
       submission.guests.flatMap((guest) => guest.files.map((file) => [file.id, file]))
     );
     for (const fileId of retainedIds) {
-      if (!existingFiles.has(fileId))
-        throw new ConflictException("A retained ID file does not belong to this registration");
+      if (!existingFiles.has(fileId)) {
+        throw conflict("A retained ID file does not belong to this registration");
+      }
     }
 
     const uploaded = new Map<string, Awaited<ReturnType<StorageService["head"]>>>();
     for (const key of input.guests.flatMap((guest) => (guest.idFileKey ? [guest.idFileKey] : []))) {
       const object = await this.storage.head(key);
-      if (!object || !key.startsWith(`admin-edits/${id}/`))
-        throw new ConflictException("An edited ID file is missing");
+      if (!object || !key.startsWith(`admin-edits/${id}/`)) {
+        throw conflict("An edited ID file is missing");
+      }
       uploaded.set(key, object);
     }
 
     for (const [index, guest] of input.guests.entries()) {
-      if (guest.id && !existingGuests.has(guest.id))
-        throw new ConflictException("A guest does not belong to this registration");
+      if (guest.id && !existingGuests.has(guest.id)) {
+        throw conflict("A guest does not belong to this registration");
+      }
       if (guestRequiresId(index) && guest.retainFileIds.length === 0 && !guest.idFileKey) {
-        throw new ConflictException(`Valid ID is required for ${guest.fullName}`);
+        throw conflict(`Valid ID is required for ${guest.fullName}`);
       }
     }
 
-    await this.prisma.$transaction(async (tx) => {
-      await tx.guest.deleteMany({ where: { submissionId: id } });
-      await tx.submission.update({
-        where: { id },
-        data: {
-          guestEmail: input.guestEmail,
-          purpose: input.purpose,
-          status: needsAiCheck ? "AI_CHECK_PENDING" : "READY_FOR_REVIEW"
-        }
-      });
-      await tx.invite.update({ where: { id: submission.inviteId }, data: { purpose: input.purpose } });
-
-      for (const [index, guest] of input.guests.entries()) {
-        const previous = guest.id ? existingGuests.get(guest.id) : undefined;
-        const created = await tx.guest.create({
-          data: {
-            submissionId: id,
-            fullName: guest.fullName,
-            age: previous?.age ?? null,
-            requiresId: guestRequiresId(index)
-          }
+    const now = new Date().toISOString();
+    const deleteAfter = new Date(Date.now() + 31 * 86_400_000).toISOString();
+    const nextGuests: GuestEmbedded[] = input.guests.map((guest, index) => {
+      const previous = guest.id ? existingGuests.get(guest.id) : undefined;
+      const guestFiles: GuestFileEmbedded[] = guest.retainFileIds.map((fileId) => existingFiles.get(fileId)!);
+      if (guest.idFileKey) {
+        const object = uploaded.get(guest.idFileKey)!;
+        guestFiles.push({
+          id: randomUUID(),
+          storageKey: guest.idFileKey,
+          filename: object?.metadata.originalName ?? guest.idFileKey.split("/").at(-1) ?? "guest-id",
+          contentType: object?.contentType ?? "application/octet-stream",
+          sizeBytes: object?.size ?? 0,
+          deleteAfter,
+          createdAt: now
         });
-        for (const fileId of guest.retainFileIds) {
-          const file = existingFiles.get(fileId)!;
-          await tx.guestFile.create({
-            data: {
-              guestId: created.id,
-              storageKey: file.storageKey,
-              filename: file.filename,
-              contentType: file.contentType,
-              sizeBytes: file.sizeBytes,
-              deleteAfter: file.deleteAfter
-            }
-          });
-        }
-        if (guest.idFileKey) {
-          const object = uploaded.get(guest.idFileKey)!;
-          await tx.guestFile.create({
-            data: {
-              guestId: created.id,
-              storageKey: guest.idFileKey,
-              filename: object.metadata.originalName ?? guest.idFileKey.split("/").at(-1) ?? "guest-id",
-              contentType: object.contentType ?? "application/octet-stream",
-              sizeBytes: object.size ?? 0,
-              deleteAfter: new Date(Date.now() + 31 * 86_400_000)
-            }
-          });
-        }
       }
+      return {
+        id: previous?.id ?? randomUUID(),
+        fullName: guest.fullName,
+        age: previous?.age ?? null,
+        requiresId: guestRequiresId(index),
+        createdAt: previous?.createdAt ?? now,
+        files: guestFiles
+      };
+    });
 
-      if (needsAiCheck) {
-        await tx.submissionAiReview.upsert({
-          where: { submissionId: id },
-          create: {
-            submissionId: id,
-            status: "PENDING",
-            model: AI_REVIEW_MODEL
-          },
-          update: {
-            status: "PENDING",
+    const nextStatus: SubmissionStatus = needsAiCheck ? "ai_check_pending" : "ready_for_review";
+    const batch = this.db.firestore.batch();
+    batch.update(ref, {
+      guestEmail: input.guestEmail,
+      purpose: input.purpose,
+      status: nextStatus,
+      guests: nextGuests,
+      aiReview: needsAiCheck
+        ? {
+            status: "pending",
             model: AI_REVIEW_MODEL,
             results: [],
             error: null,
             checkedAt: null,
             notificationSentAt: null,
-            notificationError: null
+            notificationError: null,
+            createdAt: submission.aiReview?.createdAt ?? now,
+            updatedAt: now
           }
-        });
-      } else {
-        await tx.submissionAiReview.deleteMany({ where: { submissionId: id } });
-      }
+        : null,
+      updatedAt: now
     });
+    batch.update(this.db.invites.doc(submission.inviteId), { purpose: input.purpose });
+    await batch.commit();
 
     const removedKeys = submission.guests
       .flatMap((guest) => guest.files)
@@ -241,129 +235,121 @@ export class SubmissionsService {
     await this.audit.record(actor, "submission.updated", "submission", id, {
       guestCount: input.guests.length,
       purpose: input.purpose,
-      previousStatus: submission.status.toLowerCase(),
-      status: needsAiCheck ? "ai_check_pending" : "ready_for_review"
+      previousStatus: submission.status,
+      status: nextStatus
     });
     if (needsAiCheck) await this.jobs?.enqueue("aiReview.queue");
-    return { ok: true, status: needsAiCheck ? "ai_check_pending" : "ready_for_review" };
+    return { ok: true, status: nextStatus };
   }
 
   async confirm(id: string) {
-    const updated = await this.prisma.submission.updateMany({
-      where: {
-        id,
-        status: {
-          in: [SubmissionStatus.READY_FOR_REVIEW, SubmissionStatus.FAILED]
-        }
-      },
-      data: { status: SubmissionStatus.QUEUED }
-    });
-
-    if (!updated.count) {
-      const current = await this.prisma.submission.findUnique({ where: { id }, select: { status: true } });
-      if (!current) throw new NotFoundException("Submission not found");
-      if (current.status === SubmissionStatus.QUEUED || current.status === SubmissionStatus.SUBMITTING) {
-        return { ok: true, queued: true, alreadyRunning: true, status: current.status.toLowerCase() };
+    const ref = this.db.submissions.doc(id);
+    const outcome = await this.db.firestore.runTransaction(async (tx) => {
+      const submission = (await tx.get(ref)).data();
+      if (!submission) throw notFound("Submission not found");
+      if (submission.status === "queued" || submission.status === "submitting") {
+        return { ok: true, queued: true, alreadyRunning: true, status: submission.status };
       }
-      throw new ConflictException("Submission cannot be confirmed in its current state");
-    }
-
-    await this.prisma.automationRun.create({
-      data: { submissionId: id, status: "queued" }
+      if (submission.status !== "ready_for_review" && submission.status !== "failed") {
+        throw conflict("Submission cannot be confirmed in its current state");
+      }
+      const now = new Date().toISOString();
+      const runs = [
+        ...(submission.runs ?? []),
+        {
+          id: randomUUID(),
+          status: "queued",
+          errorMessage: null,
+          screenshotStorageKey: null,
+          createdAt: now,
+          finishedAt: null
+        }
+      ];
+      tx.update(ref, { status: "queued", runs, updatedAt: now });
+      return { ok: true, queued: true, status: "queued" as const };
     });
-    await this.jobs?.enqueue("automation.queue");
-    return { ok: true, queued: true, status: "queued" };
+
+    if (!outcome.alreadyRunning) await this.jobs?.enqueue("automation.queue");
+    return outcome;
   }
 
   async reject(id: string) {
-    const result = await this.prisma.submission.updateMany({
-      where: { id, status: { in: [SubmissionStatus.READY_FOR_REVIEW, SubmissionStatus.FAILED] } },
-      data: { status: SubmissionStatus.REJECTED }
+    const ref = this.db.submissions.doc(id);
+    await this.db.firestore.runTransaction(async (tx) => {
+      const submission = (await tx.get(ref)).data();
+      if (!submission || (submission.status !== "ready_for_review" && submission.status !== "failed")) {
+        throw conflict("Submission cannot be rejected");
+      }
+      tx.update(ref, { status: "rejected", updatedAt: new Date().toISOString() });
     });
-    if (!result.count) throw new ConflictException("Submission cannot be rejected");
     return { ok: true };
   }
 
   async reset(id: string) {
-    const result = await this.prisma.submission.updateMany({
-      where: { id, status: { in: [SubmissionStatus.QUEUED, SubmissionStatus.SUBMITTING] } },
-      data: { status: SubmissionStatus.READY_FOR_REVIEW }
-    });
-    if (!result.count) throw new ConflictException("Submission is not queued or submitting");
-
-    await this.prisma.automationRun.create({
-      data: {
-        submissionId: id,
-        status: "reset_to_ready_for_review",
-        errorMessage: "Manually reset stale submitting status",
-        finishedAt: new Date()
+    const ref = this.db.submissions.doc(id);
+    await this.db.firestore.runTransaction(async (tx) => {
+      const submission = (await tx.get(ref)).data();
+      if (!submission || (submission.status !== "queued" && submission.status !== "submitting")) {
+        throw conflict("Submission is not queued or submitting");
       }
+      const now = new Date().toISOString();
+      const runs = [
+        ...(submission.runs ?? []),
+        {
+          id: randomUUID(),
+          status: "reset_to_ready_for_review",
+          errorMessage: "Manually reset stale submitting status",
+          screenshotStorageKey: null,
+          createdAt: now,
+          finishedAt: now
+        }
+      ];
+      tx.update(ref, { status: "ready_for_review", runs, updatedAt: now });
     });
     return { ok: true };
   }
 
   async remove(id: string) {
-    const submission = await this.prisma.submission.findUnique({
-      where: { id },
-      include: {
-        guests: { include: { files: true } },
-        runs: { select: { screenshotStorageKey: true } }
-      }
-    });
-    if (!submission) throw new NotFoundException("Submission not found");
+    const ref = this.db.submissions.doc(id);
+    const submission = (await ref.get()).data();
+    if (!submission) throw notFound("Submission not found");
 
     const keys = [
       ...submission.guests.flatMap((guest) => guest.files.map((file) => file.storageKey)),
       ...submission.runs.flatMap((run) => (run.screenshotStorageKey ? [run.screenshotStorageKey] : []))
     ];
-    await this.prisma.submission.delete({ where: { id } });
+    await ref.delete();
     await Promise.allSettled(keys.map((key) => this.storage.delete(key)));
     return { ok: true, deletedFiles: keys.length };
-  }
-
-  // Short-lived signed URL: Lambda responses are capped at 6 MB, so files are served by S3 directly.
-  async fileUrl(id: string) {
-    const file = await this.prisma.guestFile.findUnique({ where: { id } });
-    if (!file) throw new NotFoundException("File not found");
-    if (!(await this.storage.head(file.storageKey))) throw new NotFoundException("File is missing from storage");
-    return this.storage.presignGet(file.storageKey, { filename: file.filename, contentType: file.contentType });
   }
 }
 
 function ensureEditable(status: SubmissionStatus) {
   if (
-    status !== SubmissionStatus.READY_FOR_REVIEW &&
-    status !== SubmissionStatus.FAILED &&
-    status !== SubmissionStatus.REJECTED &&
-    status !== SubmissionStatus.AI_REVIEW_REQUIRED &&
-    status !== SubmissionStatus.AI_CHECK_PENDING
+    status !== "ready_for_review" &&
+    status !== "failed" &&
+    status !== "rejected" &&
+    status !== "ai_review_required" &&
+    status !== "ai_check_pending"
   ) {
-    throw new ConflictException("Registration can no longer be edited after PMO processing begins");
+    throw conflict("Registration can no longer be edited after PMO processing begins");
   }
 }
 
 function statusesFor(filter?: string): SubmissionStatus[] {
   if (filter === "ready_for_review") {
     return [
-      SubmissionStatus.AI_CHECK_PENDING,
-      SubmissionStatus.AI_CHECKING,
-      SubmissionStatus.AI_REVIEW_REQUIRED,
-      SubmissionStatus.READY_FOR_REVIEW,
-      SubmissionStatus.QUEUED,
-      SubmissionStatus.SUBMITTING,
-      SubmissionStatus.FAILED,
-      SubmissionStatus.SUBMITTED_EMAIL_FAILED
+      "ai_check_pending",
+      "ai_checking",
+      "ai_review_required",
+      "ready_for_review",
+      "queued",
+      "submitting",
+      "failed",
+      "submitted_email_failed"
     ];
   }
-  if (filter === "done") return [SubmissionStatus.SUBMITTED, SubmissionStatus.SUBMITTED_EMAIL_SENT];
-  if (filter === "rejected") return [SubmissionStatus.REJECTED];
-  return Object.values(SubmissionStatus);
-}
-
-function dateOnly(value: Date) {
-  return value.toISOString().slice(0, 10);
-}
-
-function readAiResults(value: unknown) {
-  return Array.isArray(value) ? value : [];
+  if (filter === "done") return ["submitted", "submitted_email_sent"];
+  if (filter === "rejected") return ["rejected"];
+  return [...SUBMISSION_STATUSES];
 }
