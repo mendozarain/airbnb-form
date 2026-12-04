@@ -1,5 +1,4 @@
 import { z } from "zod";
-import type { PricingConfig } from "./pricing-schema.js";
 
 export const PURPOSES = ["Tenant", "Visitor of Tenant", "Viewing"] as const;
 export const BUILDING_CODES = ["A", "B", "C", "D"] as const;
@@ -91,7 +90,7 @@ export const regenerateInviteSchema = z.object({
 
 export const emailInviteSchema = z.object({ email: z.string().trim().email("Enter a valid email") });
 
-export const assignInviteBookingSchema = z.object({ bookingId: z.string().uuid().nullable() });
+export const assignInviteBookingSchema = z.object({ bookingId: z.string().min(1).nullable() });
 
 export const guestSubmissionSchema = z
   .object({
@@ -110,9 +109,9 @@ export const guestSubmissionSchema = z
   });
 
 export const editableGuestSchema = z.object({
-  id: z.string().uuid().optional(),
+  id: z.string().min(1).optional(),
   fullName: z.string().trim().min(1, "Guest name is required"),
-  retainFileIds: z.array(z.string().uuid()).default([]),
+  retainFileIds: z.array(z.string().min(1)).default([]),
   idFileKey: z.string().optional()
 });
 
@@ -226,183 +225,6 @@ export type BookingDetail = BookingSummary & {
   bookedAt?: string | null;
   cancelledAt?: string | null;
   registrations: BookingRegistration[];
-};
-
-export type CalendarBooking = Pick<
-  BookingSummary,
-  "id" | "guestName" | "channelType" | "status" | "checkIn" | "checkOut" | "registrationStatus"
->;
-
-export type CalendarDay = {
-  date: string;
-  available: boolean | null;
-  airbnbPrice: number | null;
-  recommendedPrice: number | null;
-  recommendedMinStay?: number | null;
-  event?: string | null;
-  reasons: string[];
-  channels: Array<{
-    channelType: string;
-    listingId: string;
-    price: number | null;
-    inventory: number | null;
-    restrictions: unknown;
-  }>;
-};
-
-export type CalendarMonth = {
-  start: string;
-  end: string;
-  syncedAt?: string | null;
-  warning?: string | null;
-  bookings: CalendarBooking[];
-  days: CalendarDay[];
-};
-
-export {
-  PRICING_ALGORITHM,
-  airbnbExtraGuestFeeError,
-  pricingConfigSchema,
-  pricingEventSchema,
-  pricingListingSchema
-} from "./pricing-schema.js";
-export type { PricingConfig, PricingEvent, PricingListing } from "./pricing-schema.js";
-export type PricingSettings = {
-  version: number;
-  automationOn: boolean;
-  automationAvailable: boolean;
-  config: PricingConfig;
-  updatedAt: string;
-  updatedBy?: string | null;
-  history: Array<{
-    version: number;
-    changedBy?: string | null;
-    createdAt: string;
-  }>;
-};
-
-export type PricingRestrictionRange = {
-  start_date: string;
-  end_date: string;
-  min_stay_on_arrival: number;
-};
-
-export type PricingChannelRestrictions = {
-  channelType: string;
-  listingId: string;
-  restrictions: PricingRestrictionRange[];
-};
-
-export type PricingDay = {
-  date: string;
-  leadDays?: number;
-  minStay: number;
-  platformPrices?: Array<{ channelType: string; listingId: string; price: number }>;
-  airbnbPrice: number;
-  available: boolean;
-  occupancyRatio: number;
-  event?: string | null;
-  reasons: string[];
-};
-
-export type PricingRun = {
-  id: string;
-  mode: "preview" | "manual" | "automatic";
-  status: "running" | "previewed" | "submitted" | "partial_failed" | "failed";
-  settingsVersion: number;
-  initiatedBy?: string | null;
-  errorMessage?: string | null;
-  startedAt: string;
-  finishedAt?: string | null;
-  submissions?: Array<{
-    id: string;
-    channelType: string;
-    listingId: string;
-    attempt: number;
-    status: string;
-    requestId?: string | null;
-    error?: string | null;
-    createdAt: string;
-  }>;
-};
-
-export type PricingLengthOfStay = {
-  weeklyDiscountPercent: number;
-  monthlyDiscountPercent: number;
-  appliedByAutomation: false;
-  note: string;
-};
-
-export type PricingExtraGuest = {
-  fee: number;
-  includedGuests: number;
-  airbnb: "pushed-on-apply";
-  otherChannels: "manual";
-};
-
-export type PricingPreview = PricingRun & {
-  occupancy: Record<string, { booked: number; total: number; ratio: number }>;
-  days: PricingDay[];
-  restrictions: PricingChannelRestrictions[];
-  lengthOfStay: PricingLengthOfStay | null;
-  extraGuest: PricingExtraGuest | null;
-};
-
-export const airbnbDiscountRuleSchema = z
-  .object({
-    discount: z.coerce.number().int().min(0).max(100),
-    days: z.coerce.number().int().min(1).max(365)
-  })
-  .strict();
-
-const airbnbWeekdaySchema = z.coerce.number().int().min(0).max(6);
-
-export const airbnbPricingRulesPatchSchema = z
-  .object({
-    weeklyDiscount: z.coerce.number().int().min(0).max(100).optional(),
-    monthlyDiscount: z.coerce.number().int().min(0).max(100).optional(),
-    earlyBirdDiscount: z.array(airbnbDiscountRuleSchema).max(20).optional(),
-    lastMinuteDiscount: z.array(airbnbDiscountRuleSchema).max(20).optional(),
-    highRatedGuestDiscount: z.boolean().optional(),
-    mobileOnlyDiscount: z.boolean().optional(),
-    minimumStay: z.coerce.number().int().min(1).max(365).optional(),
-    maximumStay: z.coerce.number().int().min(1).max(1125).optional(),
-    advanceNotice: z.coerce.number().int().min(0).max(8760).optional(),
-    availabilityWindow: z.coerce.number().int().min(1).max(1095).optional(),
-    preparationTime: z.coerce.number().int().min(0).max(7).optional(),
-    daysOfWeekCheckIn: z.array(airbnbWeekdaySchema).max(7).optional(),
-    daysOfWeekCheckOut: z.array(airbnbWeekdaySchema).max(7).optional()
-  })
-  .strict()
-  .refine((value) => Object.keys(value).length > 0, "At least one Airbnb setting is required")
-  .refine(
-    (value) =>
-      value.minimumStay === undefined ||
-      value.maximumStay === undefined ||
-      value.minimumStay <= value.maximumStay,
-    { message: "Minimum stay cannot exceed maximum stay", path: ["minimumStay"] }
-  );
-
-export type AirbnbDiscountRule = z.infer<typeof airbnbDiscountRuleSchema>;
-export type AirbnbPricingRulesPatch = z.infer<typeof airbnbPricingRulesPatchSchema>;
-export type AirbnbPricingRules = {
-  listingId: string;
-  listingCurrency: string;
-  basePrice: number;
-  weekendPrice: number | null;
-  longTermDiscount: AirbnbDiscountRule[];
-  earlyBirdDiscount: AirbnbDiscountRule[];
-  lastMinuteDiscount: AirbnbDiscountRule[];
-  highRatedGuestDiscount: boolean;
-  mobileOnlyDiscount: boolean;
-  minimumStay: number;
-  maximumStay: number;
-  advanceNotice: number | null;
-  availabilityWindow: number;
-  preparationTime: number;
-  daysOfWeekCheckIn: number[];
-  daysOfWeekCheckOut: number[];
-  syncedAt: string;
 };
 
 export type HostexAutomationStatus = {
@@ -522,14 +344,3 @@ export type SettingsStatus = {
     };
   };
 };
-
-export { PRICING_TIERS, pricingTier, tierPrice, channelPrice, startingPrice } from "./pricing.js";
-export {
-  DEFAULT_CHANNEL_RATIOS,
-  DEMAND_PRICING_DEFAULTS,
-  PRICING_EVENTS,
-  defaultListingRatio,
-  listingsWithDefaultRatios,
-  pricingConfigWithDefaults
-} from "./pricing-calendar.js";
-export { pricingPreviewCsv } from "./pricing-csv.js";

@@ -1,0 +1,24 @@
+# Cloud Run Browser Worker image with Playwright Chromium for Google Form automation.
+FROM node:22-bookworm
+
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
+    NODE_ENV=production \
+    PORT=8080
+
+WORKDIR /app
+
+COPY package.json package-lock.json ./
+COPY backend/package.json backend/package.json
+COPY frontend/package.json frontend/package.json
+COPY shared/package.json shared/package.json
+COPY infra/package.json infra/package.json
+RUN NODE_ENV=development npm ci --workspace backend --workspace shared
+RUN npx playwright install --with-deps chromium
+
+COPY backend backend
+COPY shared shared
+COPY tsconfig.base.json tsconfig.base.json
+RUN npm run build --workspace shared && npm run build --workspace backend
+
+EXPOSE 8080
+CMD ["node", "backend/dist/worker-server.js"]

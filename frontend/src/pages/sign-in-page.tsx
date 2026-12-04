@@ -1,6 +1,6 @@
 import { zodResolver } from "@hookform/resolvers/zod";
 import { Lock, Mail } from "lucide-react";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useForm } from "react-hook-form";
 import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
@@ -11,12 +11,13 @@ import { authClient } from "@/lib/auth-client";
 
 const schema = z.object({
   email: z.string().email("Enter a valid email"),
-  password: z.string().min(8, "Password must be at least 8 characters")
+  password: z.string().min(6, "Password must be at least 6 characters")
 });
 
 export function SignInPage() {
   const navigate = useNavigate();
   const session = authClient.useSession();
+  const [googleBusy, setGoogleBusy] = useState(false);
   const form = useForm<z.infer<typeof schema>>({
     resolver: zodResolver(schema),
     defaultValues: { email: "", password: "" }
@@ -26,8 +27,22 @@ export function SignInPage() {
     if (session.data) navigate("/admin", { replace: true });
   }, [session.data, navigate]);
 
+  const signInWithGoogle = async () => {
+    setGoogleBusy(true);
+    try {
+      const result = await authClient.signInWithGoogle();
+      if (result.error) {
+        toast.error(result.error.message);
+        return;
+      }
+      navigate("/admin", { replace: true });
+    } finally {
+      setGoogleBusy(false);
+    }
+  };
+
   const submit = form.handleSubmit(async (values) => {
-    const result = await authClient.signIn.email(values);
+    const result = await authClient.signInWithEmail(values.email, values.password);
     if (result.error) {
       toast.error(result.error.message ?? "Could not sign in");
       return;
@@ -44,7 +59,27 @@ export function SignInPage() {
         </div>
         <h1 className="mt-6 text-[32px] leading-9 font-semibold tracking-tight text-ink">Sign in</h1>
         <p className="mt-2 text-base text-ink-muted">Manage bookings and guest registrations.</p>
-        <form className="mt-7 space-y-5" onSubmit={submit} noValidate>
+
+        <div className="mt-7">
+          <Button
+            type="button"
+            size="lg"
+            className="w-full"
+            loading={googleBusy}
+            loadingText="Signing in with Google…"
+            onClick={() => void signInWithGoogle()}
+          >
+            Continue with Google
+          </Button>
+        </div>
+
+        <div className="my-6 flex items-center gap-3 text-xs text-ink-muted">
+          <span className="h-px flex-1 bg-line" />
+          <span>or sign in with email</span>
+          <span className="h-px flex-1 bg-line" />
+        </div>
+
+        <form className="space-y-5" onSubmit={submit} noValidate>
           <IconField
             icon={Mail}
             label="Email"
@@ -64,12 +99,13 @@ export function SignInPage() {
             {...form.register("password")}
           />
           <Button
+            variant="secondary"
             size="lg"
             className="w-full"
             loading={form.formState.isSubmitting}
             loadingText="Signing in…"
           >
-            Sign in
+            Sign in with email
           </Button>
         </form>
       </section>

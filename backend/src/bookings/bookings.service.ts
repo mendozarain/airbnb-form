@@ -1,88 +1,121 @@
-import {
-  ConflictException,
-  Injectable,
-  NotFoundException,
-  ServiceUnavailableException
-} from "@nestjs/common";
+import { randomUUID } from "node:crypto";
 import { isRelayEmail } from "@cozy-d-714/shared";
-import { AuditService, type AuditActor } from "../audit/audit.service.js";
-import { EmailService, renderRegistrationInviteEmail } from "../automation/email.service.js";
+import type { AuditActor, AuditService } from "../audit/audit.service.js";
+import { type EmailService, renderRegistrationInviteEmail } from "../automation/email.service.js";
+import { conflict, notFound, serviceUnavailable } from "../common/errors.js";
 import { requiredEnv } from "../config/env.js";
-import { HostexDeliveryKind, HostexDeliveryStatus, InviteStatus } from "../generated/prisma/enums.js";
-import { HostexApiError, HostexClient, HostexUncertainSendError } from "../hostex/hostex.client.js";
-import { PrismaService } from "../prisma/prisma.service.js";
+import type { FirestoreDb } from "../db/firestore.js";
+import type {
+  BookingDoc,
+  HostexBookingAutomationDoc,
+  HostexMessageDeliveryDoc,
+  InviteDoc,
+  SubmissionDoc
+} from "../db/types.js";
+import { HostexApiError, type HostexClient, HostexUncertainSendError } from "../hostex/hostex.client.js";
 import { bookingRegistrationStatus } from "./registration-status.js";
 
 const MESSAGE = (firstName: string, guestUrl: string) =>
   `Hi ${firstName}, please complete the guest registration form for your upcoming stay at Cozy Davao D-714 before arrival: ${guestUrl}\n\n` +
   "Please enter the full name of every guest staying, and upload a photo of your own valid ID. Thank you!";
 
-@Injectable()
 export class BookingsService {
   constructor(
-    private readonly prisma: PrismaService,
+    private readonly db: FirestoreDb,
     private readonly hostex: HostexClient,
     private readonly audit: AuditService,
     private readonly email: EmailService
   ) {}
 
   async list(input: { start?: string; end?: string; status?: string; query?: string }) {
-    const query = input.query?.trim();
-    const bookings = await this.prisma.booking.findMany({
-      where: {
-        ...(input.start || input.end
-          ? {
-              checkIn: {
-                ...(input.start ? { gte: dateValue(input.start) } : {}),
-                ...(input.end ? { lte: dateValue(input.end) } : {})
-              }
-            }
-          : {}),
-        ...(input.status ? { status: input.status } : {}),
-        ...(query
-          ? {
-              OR: [
-                { guestName: { contains: query, mode: "insensitive" } },
-                { guestEmail: { contains: query, mode: "insensitive" } },
-                { reservationCode: { contains: query, mode: "insensitive" } },
-                { stayCode: { contains: query, mode: "insensitive" } }
-              ]
-            }
-          : {})
-      },
-      include: { invites: { include: { submission: true } } },
-      orderBy: { createdAt: "desc" },
-      take: 500
-    });
-    return { bookings: bookings.sort(compareRegistrationBookings).map(bookingSummary) };
+    const query = input.query?.trim().toLowerCase();
+    const [bookingsSnap, invitesSnap, submissionsSnap] = await Promise.all([
+      this.db.bookings.get(),
+      this.db.invites.get(),
+      this.db.submissions.get()
+    ]);
+
+    const submissionByInvite = new Map<string, SubmissionDoc>();
+    for (const doc of submissionsSnap.docs) {
+      const s = doc.data();
+      submissionByInvite.set(s.inviteId, s);
+    }
+
+    const invitesByBooking = new Map<string, Array<InviteDoc & { submission: SubmissionDoc | null }>>();
+    for (const doc of invitesSnap.docs) {
+      const invite = doc.data();
+      if (!invite.bookingId) continue;
+      const list = invitesByBooking.get(invite.bookingId) ?? [];
+      list.push({ ...invite, submission: submissionByInvite.get(invite.id) ?? null });
+      invitesByBooking.set(invite.bookingId, list);
+    }
+
+    const filtered = bookingsSnap.docs
+      .map((doc) => doc.data())
+      .filter((b) => {
+        if (input.start && b.checkIn < input.start) return false;
+        if (input.end && b.checkIn > input.end) return false;
+        if (input.status && b.status !== input.status) return false;
+        if (query) {
+          const hay = [b.guestName, b.guestEmail, b.reservationCode, b.stayCode]
+            .filter(Boolean)
+            .join(" ")
+            .toLowerCase();
+          if (!hay.includes(query)) return false;
+        }
+        return true;
+      })
+      .map((b) => ({
+        ...b,
+        invites: invitesByBooking.get(b.id) ?? []
+      }))
+      .sort(compareRegistrationBookings)
+      .slice(0, 500);
+
+    return { bookings: filtered.map(bookingSummary) };
   }
 
   async get(id: string) {
-    const booking = await this.prisma.booking.findUnique({
-      where: { id },
-      include: {
-        invites: {
-          include: {
-            submission: true,
-            hostexAutomation: true,
-            hostexDeliveries: { orderBy: { createdAt: "asc" } }
-          },
-          orderBy: { createdAt: "desc" }
-        }
-      }
-    });
-    if (!booking) throw new NotFoundException("Booking not found");
-    const summary = bookingSummary(booking);
-    const emailEvents = booking.invites.length
-      ? await this.prisma.adminAuditEvent.findMany({
-          where: {
-            action: "invite.emailed",
-            entityType: "invite",
-            entityId: { in: booking.invites.map((invite) => invite.id) }
-          },
-          orderBy: { createdAt: "asc" }
-        })
-      : [];
+    const booking = (await this.db.bookings.doc(id).get()).data();
+    if (!booking) throw notFound("Booking not found");
+
+    const [invitesSnap, deliveriesSnap, autoSnap] = await Promise.all([
+      this.db.invites.where("bookingId", "==", id).get(),
+      this.db.hostexMessageDeliveries.where("bookingId", "==", id).get(),
+      this.db.hostexBookingAutomations.doc(id).get()
+    ]);
+
+    const invites = invitesSnap.docs
+      .map((doc) => doc.data())
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    const inviteIds = invites.map((i) => i.id);
+    const [submissionsMap, emailEvents] = await Promise.all([
+      this.loadSubmissionsByInvite(inviteIds),
+      this.loadEmailEvents(inviteIds)
+    ]);
+
+    const deliveriesByInvite = new Map<string, HostexMessageDeliveryDoc[]>();
+    for (const doc of deliveriesSnap.docs) {
+      const d = doc.data();
+      const list = deliveriesByInvite.get(d.inviteId) ?? [];
+      list.push(d);
+      deliveriesByInvite.set(d.inviteId, list);
+    }
+    for (const list of deliveriesByInvite.values()) {
+      list.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    }
+
+    const automation = autoSnap.data() ?? null;
+    const invitesWithSubs = invites.map((invite) => ({
+      ...invite,
+      submission: submissionsMap.get(invite.id) ?? null,
+      hostexAutomation: automation?.inviteId === invite.id ? automation : null,
+      hostexDeliveries: deliveriesByInvite.get(invite.id) ?? []
+    }));
+
+    const summary = bookingSummary({ ...booking, invites: invitesWithSubs });
+
     return {
       booking: {
         ...summary,
@@ -90,53 +123,53 @@ export class BookingsService {
         listingId: booking.listingId,
         numberOfAdults: booking.numberOfAdults,
         numberOfChildren: booking.numberOfChildren,
-        bookedAt: booking.bookedAt?.toISOString() ?? null,
-        cancelledAt: booking.cancelledAt?.toISOString() ?? null,
-        registrations: booking.invites.map((invite) => ({
+        bookedAt: booking.bookedAt,
+        cancelledAt: booking.cancelledAt,
+        registrations: invitesWithSubs.map((invite) => ({
           invite: inviteSummary(invite, booking),
           submission: invite.submission
             ? {
                 id: invite.submission.id,
                 guestEmail: invite.submission.guestEmail,
-                checkIn: dateOnly(invite.submission.checkIn),
-                checkOut: dateOnly(invite.submission.checkOut),
-                status: invite.submission.status.toLowerCase(),
-                createdAt: invite.submission.createdAt.toISOString()
+                checkIn: invite.submission.checkIn,
+                checkOut: invite.submission.checkOut,
+                status: invite.submission.status,
+                createdAt: invite.submission.createdAt
               }
             : null,
           deliveries: [
             ...(invite.hostexAutomation &&
-            !invite.hostexDeliveries.some((delivery) => delivery.kind === HostexDeliveryKind.AUTOMATED)
+            !invite.hostexDeliveries.some((delivery) => delivery.kind === "automated")
               ? [
                   {
                     id: invite.hostexAutomation.id,
-                    kind: "automated",
-                    status: invite.hostexAutomation.status.toLowerCase(),
+                    kind: "automated" as const,
+                    status: invite.hostexAutomation.status,
                     attempts: invite.hostexAutomation.attempts,
-                    sentAt: invite.hostexAutomation.sentAt?.toISOString() ?? null,
-                    confirmedAt: invite.hostexAutomation.confirmedAt?.toISOString() ?? null,
+                    sentAt: invite.hostexAutomation.sentAt,
+                    confirmedAt: invite.hostexAutomation.confirmedAt,
                     lastError: invite.hostexAutomation.lastError
                   }
                 ]
               : []),
             ...invite.hostexDeliveries.map((delivery) => ({
               id: delivery.id,
-              kind: delivery.kind === HostexDeliveryKind.AUTOMATED ? "automated" : "manual",
-              status: delivery.status.toLowerCase(),
+              kind: delivery.kind,
+              status: delivery.status,
               attempts: delivery.attempts,
-              sentAt: delivery.sentAt?.toISOString() ?? null,
-              confirmedAt: delivery.confirmedAt?.toISOString() ?? null,
+              sentAt: delivery.sentAt,
+              confirmedAt: delivery.confirmedAt,
               lastError: delivery.lastError
             })),
             ...emailEvents
               .filter((event) => event.entityId === invite.id)
               .map((event) => ({
                 id: event.id,
-                kind: "email",
+                kind: "email" as const,
                 status: "sent",
                 attempts: 1,
                 to: (event.details as { to?: string } | null)?.to ?? null,
-                sentAt: event.createdAt.toISOString(),
+                sentAt: event.createdAt,
                 confirmedAt: null,
                 lastError: null
               }))
@@ -147,38 +180,50 @@ export class BookingsService {
   }
 
   async uncategorized() {
-    const invites = await this.prisma.invite.findMany({
-      where: { bookingId: null },
-      include: { submission: true },
-      orderBy: { createdAt: "desc" },
-      take: 500
-    });
+    const [invitesSnap, submissionsSnap] = await Promise.all([
+      this.db.invites.where("bookingId", "==", null).get(),
+      this.db.submissions.get()
+    ]);
+    const submissionByInvite = new Map<string, SubmissionDoc>();
+    for (const doc of submissionsSnap.docs) {
+      const s = doc.data();
+      submissionByInvite.set(s.inviteId, s);
+    }
+    const nowIso = new Date().toISOString();
+    const invites = invitesSnap.docs
+      .map((doc) => {
+        const invite = doc.data();
+        return { ...invite, submission: submissionByInvite.get(invite.id) ?? null };
+      })
+      .sort(compareRegistrationInvites)
+      .slice(0, 500);
+
     return {
-      registrations: invites.sort(compareRegistrationInvites).map((invite) => ({
+      registrations: invites.map((invite) => ({
         invite: {
           id: invite.id,
           guestUrl: invite.publicToken ? inviteUrl(invite.publicToken) : null,
-          checkIn: dateOnly(invite.checkIn),
-          checkOut: dateOnly(invite.checkOut),
+          checkIn: invite.checkIn,
+          checkOut: invite.checkOut,
           purpose: invite.purpose,
           status: invite.revokedAt
             ? "revoked"
-            : invite.status === InviteStatus.OPEN && invite.expiresAt < new Date()
+            : invite.status === "open" && invite.expiresAt < nowIso
               ? "expired"
-              : invite.status.toLowerCase(),
+              : invite.status,
           expectedGuestCount: invite.expectedGuestCount,
-          expiresAt: invite.expiresAt.toISOString(),
-          createdAt: invite.createdAt.toISOString(),
+          expiresAt: invite.expiresAt,
+          createdAt: invite.createdAt,
           booking: null
         },
         submission: invite.submission
           ? {
               id: invite.submission.id,
               guestEmail: invite.submission.guestEmail,
-              checkIn: dateOnly(invite.submission.checkIn),
-              checkOut: dateOnly(invite.submission.checkOut),
-              status: invite.submission.status.toLowerCase(),
-              createdAt: invite.submission.createdAt.toISOString()
+              checkIn: invite.submission.checkIn,
+              checkOut: invite.submission.checkOut,
+              status: invite.submission.status,
+              createdAt: invite.submission.createdAt
             }
           : null,
         deliveries: []
@@ -187,68 +232,75 @@ export class BookingsService {
   }
 
   async sendInvite(inviteId: string, allowUnknownDuplicate: boolean, actor?: AuditActor) {
-    const invite = await this.prisma.invite.findUnique({
-      where: { id: inviteId },
-      include: { booking: true, hostexDeliveries: true }
-    });
-    if (!invite) throw new NotFoundException("Invite not found");
-    if (!invite.booking) throw new ConflictException("Assign this link to a Hostex booking before sending");
-    if (!invite.booking.conversationId)
-      throw new ConflictException("This booking has no Hostex conversation");
-    if (invite.status !== InviteStatus.OPEN || invite.expiresAt <= new Date() || invite.revokedAt) {
-      throw new ConflictException("Only an active link can be sent");
+    const invite = (await this.db.invites.doc(inviteId).get()).data();
+    if (!invite) throw notFound("Invite not found");
+    const booking = invite.bookingId ? (await this.db.bookings.doc(invite.bookingId).get()).data() : undefined;
+    if (!booking) throw conflict("Assign this link to a Hostex booking before sending");
+    if (!booking.conversationId) throw conflict("This booking has no Hostex conversation");
+    if (invite.status !== "open" || invite.expiresAt <= new Date().toISOString() || invite.revokedAt) {
+      throw conflict("Only an active link can be sent");
     }
 
-    const existing = invite.hostexDeliveries
-      .filter((delivery) => delivery.kind === HostexDeliveryKind.MANUAL)
-      .sort((left, right) => right.createdAt.getTime() - left.createdAt.getTime())[0];
-    if (
-      existing &&
-      (existing.status === HostexDeliveryStatus.SENT || existing.status === HostexDeliveryStatus.CONFIRMED)
-    ) {
-      return { status: existing.status.toLowerCase(), alreadySent: true };
+    const deliveriesSnap = await this.db.hostexMessageDeliveries.where("inviteId", "==", inviteId).get();
+    const existing = deliveriesSnap.docs
+      .map((doc) => doc.data())
+      .filter((d) => d.kind === "manual")
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+
+    if (existing && (existing.status === "sent" || existing.status === "confirmed")) {
+      return { status: existing.status, alreadySent: true };
     }
-    if (existing?.status === HostexDeliveryStatus.UNKNOWN && !allowUnknownDuplicate) {
-      throw new ConflictException("Delivery outcome is unknown; confirm duplicate risk before retrying");
+    if (existing?.status === "unknown" && !allowUnknownDuplicate) {
+      throw conflict("Delivery outcome is unknown; confirm duplicate risk before retrying");
     }
 
-    const delivery = await this.prisma.hostexMessageDelivery.create({
-      data: {
-        inviteId,
-        bookingId: invite.booking.id,
-        kind: HostexDeliveryKind.MANUAL,
-        conversationId: invite.booking.conversationId,
-        status: HostexDeliveryStatus.SENDING,
-        attempts: 1,
-        lastAttemptAt: new Date()
-      }
-    });
+    const deliveryId = randomUUID();
+    const now = new Date().toISOString();
+    const delivery: HostexMessageDeliveryDoc = {
+      id: deliveryId,
+      inviteId,
+      bookingId: booking.id,
+      kind: "manual",
+      conversationId: booking.conversationId,
+      status: "sending",
+      attempts: 1,
+      nextAttemptAt: null,
+      lastAttemptAt: now,
+      sentAt: null,
+      confirmedAt: null,
+      requestId: null,
+      lastError: null,
+      createdAt: now,
+      updatedAt: now
+    };
+    await this.db.hostexMessageDeliveries.doc(deliveryId).set(delivery);
 
     try {
       const guestUrl = inviteUrl(invite.publicToken);
       const result = await this.hostex.sendMessage(
-        invite.booking.conversationId,
-        MESSAGE(firstName(invite.booking.guestName), guestUrl)
+        booking.conversationId,
+        MESSAGE(firstName(booking.guestName), guestUrl)
       );
-      const updated = await this.prisma.hostexMessageDelivery.update({
-        where: { id: delivery.id },
-        data: { status: HostexDeliveryStatus.SENT, sentAt: new Date(), requestId: result.requestId }
+      const sentAt = new Date().toISOString();
+      await this.db.hostexMessageDeliveries.doc(deliveryId).update({
+        status: "sent",
+        sentAt,
+        requestId: result.requestId,
+        updatedAt: sentAt
       });
       await this.audit.record(actor, "invite.sent", "invite", inviteId, {
-        bookingId: invite.booking.id,
-        deliveryId: updated.id,
+        bookingId: booking.id,
+        deliveryId,
         kind: "manual"
       });
       return { status: "sent" };
     } catch (error) {
       const uncertain = error instanceof HostexUncertainSendError;
-      await this.prisma.hostexMessageDelivery.update({
-        where: { id: delivery.id },
-        data: {
-          status: uncertain ? HostexDeliveryStatus.UNKNOWN : HostexDeliveryStatus.BLOCKED,
-          requestId: error instanceof HostexApiError ? error.requestId : null,
-          lastError: safeError(error)
-        }
+      await this.db.hostexMessageDeliveries.doc(deliveryId).update({
+        status: uncertain ? "unknown" : "blocked",
+        requestId: error instanceof HostexApiError ? error.requestId : null,
+        lastError: safeError(error),
+        updatedAt: new Date().toISOString()
       });
       if (!uncertain) throw error;
       return { status: "unknown" };
@@ -256,86 +308,100 @@ export class BookingsService {
   }
 
   async emailInvite(inviteId: string, to: string, actor?: AuditActor) {
-    const invite = await this.prisma.invite.findUnique({
-      where: { id: inviteId },
-      include: { booking: true }
-    });
-    if (!invite) throw new NotFoundException("Invite not found");
-    if (!invite.booking) throw new ConflictException("Assign this link to a booking before emailing it");
-    if (invite.status !== InviteStatus.OPEN || invite.expiresAt <= new Date() || invite.revokedAt) {
-      throw new ConflictException("Only an active link can be emailed");
+    const invite = (await this.db.invites.doc(inviteId).get()).data();
+    if (!invite) throw notFound("Invite not found");
+    const booking = invite.bookingId ? (await this.db.bookings.doc(invite.bookingId).get()).data() : undefined;
+    if (!booking) throw conflict("Assign this link to a booking before emailing it");
+    if (invite.status !== "open" || invite.expiresAt <= new Date().toISOString() || invite.revokedAt) {
+      throw conflict("Only an active link can be emailed");
     }
-    if (!this.email.configured()) throw new ServiceUnavailableException("Email sending is not configured");
+    if (!this.email.configured()) throw serviceUnavailable("Email sending is not configured");
 
     const message = renderRegistrationInviteEmail({
-      guestName: invite.booking.guestName,
+      guestName: booking.guestName,
       guestUrl: inviteUrl(invite.publicToken),
-      checkIn: dateOnly(invite.checkIn),
-      checkOut: dateOnly(invite.checkOut),
+      checkIn: invite.checkIn,
+      checkOut: invite.checkOut,
       purpose: invite.purpose
     });
     const result = await this.email.sendMessage({ to, subject: message.subject, html: message.html });
 
-    // Keep the real address from chat so the booking shows it, but never overwrite one we already trust.
-    if (isRelayEmail(invite.booking.guestEmail)) {
-      await this.prisma.booking.update({ where: { id: invite.booking.id }, data: { guestEmail: to } });
+    if (isRelayEmail(booking.guestEmail)) {
+      await this.db.bookings.doc(booking.id).update({ guestEmail: to, updatedAt: new Date().toISOString() });
     }
     await this.audit.record(actor, "invite.emailed", "invite", inviteId, {
       to,
-      bookingId: invite.booking.id,
+      bookingId: booking.id,
       messageId: result.messageId
     });
     return { status: "sent", to };
   }
 
   async reconcileInvite(inviteId: string, actor?: AuditActor) {
-    const delivery = await this.prisma.hostexMessageDelivery.findFirst({
-      where: { inviteId, kind: HostexDeliveryKind.MANUAL },
-      orderBy: { createdAt: "desc" },
-      include: { invite: { include: { booking: true } } }
-    });
-    if (!delivery) throw new NotFoundException("Hostex message delivery not found");
-    if (!delivery.conversationId) throw new ConflictException("This delivery has no Hostex conversation");
-    const guestUrl = inviteUrl(delivery.invite.publicToken);
+    const [deliveriesSnap, inviteSnap] = await Promise.all([
+      this.db.hostexMessageDeliveries.where("inviteId", "==", inviteId).get(),
+      this.db.invites.doc(inviteId).get()
+    ]);
+    const delivery = deliveriesSnap.docs
+      .map((doc) => doc.data())
+      .filter((d) => d.kind === "manual")
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+    const invite = inviteSnap.data();
+    if (!delivery || !invite) throw notFound("Hostex message delivery not found");
+    if (!delivery.conversationId) throw conflict("This delivery has no Hostex conversation");
+
+    const guestUrl = inviteUrl(invite.publicToken);
     const conversation = await this.hostex.getConversation(delivery.conversationId);
     const confirmed = conversation.messages.some(
       (message) => message.sender_role !== "guest" && message.content?.includes(guestUrl)
     );
     if (confirmed) {
-      await this.prisma.hostexMessageDelivery.update({
-        where: { id: delivery.id },
-        data: { status: HostexDeliveryStatus.CONFIRMED, confirmedAt: new Date(), lastError: null }
+      const now = new Date().toISOString();
+      await this.db.hostexMessageDeliveries.doc(delivery.id).update({
+        status: "confirmed",
+        confirmedAt: now,
+        lastError: null,
+        updatedAt: now
       });
       await this.audit.record(actor, "invite.delivery_confirmed", "invite", inviteId, {
         deliveryId: delivery.id
       });
     }
-    return { ok: true, confirmed, status: confirmed ? "confirmed" : delivery.status.toLowerCase() };
+    return { ok: true, confirmed, status: confirmed ? "confirmed" : delivery.status };
+  }
+
+  private async loadSubmissionsByInvite(inviteIds: string[]) {
+    const map = new Map<string, SubmissionDoc>();
+    for (let i = 0; i < inviteIds.length; i += 30) {
+      const chunk = inviteIds.slice(i, i + 30);
+      const snap = await this.db.submissions.where("inviteId", "in", chunk).get();
+      for (const doc of snap.docs) {
+        const s = doc.data();
+        map.set(s.inviteId, s);
+      }
+    }
+    return map;
+  }
+
+  private async loadEmailEvents(inviteIds: string[]) {
+    const results: Array<{ id: string; entityId: string; details: Record<string, unknown> | null; createdAt: string }> =
+      [];
+    for (let i = 0; i < inviteIds.length; i += 30) {
+      const chunk = inviteIds.slice(i, i + 30);
+      const snap = await this.db.adminAuditEvents
+        .where("entityType", "==", "invite")
+        .where("entityId", "in", chunk)
+        .get();
+      for (const doc of snap.docs) {
+        const event = doc.data();
+        if (event.action === "invite.emailed") results.push(event);
+      }
+    }
+    return results.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }
 }
 
-function bookingSummary(booking: {
-  id: string;
-  reservationCode: string;
-  stayCode: string;
-  propertyId: number;
-  channelType: string;
-  status: string;
-  guestName: string | null;
-  guestEmail: string | null;
-  guestPhone: string | null;
-  numberOfGuests: number | null;
-  conversationId: string | null;
-  checkIn: Date;
-  checkOut: Date;
-  lastSyncedAt: Date;
-  invites: Array<{
-    status: InviteStatus;
-    expiresAt: Date;
-    revokedAt: Date | null;
-    submission: { status: string } | null;
-  }>;
-}) {
+function bookingSummary(booking: BookingDoc & { invites: Array<InviteDoc & { submission: SubmissionDoc | null }> }) {
   return {
     id: booking.id,
     reservationCode: booking.reservationCode,
@@ -348,52 +414,33 @@ function bookingSummary(booking: {
     guestPhone: booking.guestPhone,
     numberOfGuests: booking.numberOfGuests,
     conversationId: booking.conversationId,
-    checkIn: dateOnly(booking.checkIn),
-    checkOut: dateOnly(booking.checkOut),
-    lastSyncedAt: booking.lastSyncedAt.toISOString(),
+    checkIn: booking.checkIn,
+    checkOut: booking.checkOut,
+    lastSyncedAt: booking.lastSyncedAt,
     registrationStatus: bookingRegistrationStatus(booking.invites, booking.checkOut),
     registrationCount: booking.invites.length
   };
 }
 
 function inviteSummary(
-  invite: {
-    id: string;
-    publicToken: string | null;
-    checkIn: Date;
-    checkOut: Date;
-    purpose: string;
-    status: InviteStatus;
-    expectedGuestCount: number;
-    expiresAt: Date;
-    createdAt: Date;
-    revokedAt: Date | null;
-    hostexAutomation: {
-      channelType: string;
-      status: HostexDeliveryStatus;
-      dueAt: Date;
-      attempts: number;
-      sentAt: Date | null;
-      confirmedAt: Date | null;
-      lastError: string | null;
-    } | null;
-  },
-  booking: { id: string; guestName: string | null; channelType: string; stayCode: string }
+  invite: InviteDoc & { hostexAutomation: HostexBookingAutomationDoc | null },
+  booking: BookingDoc
 ) {
+  const nowIso = new Date().toISOString();
   return {
     id: invite.id,
     guestUrl: invite.publicToken ? inviteUrl(invite.publicToken) : null,
-    checkIn: dateOnly(invite.checkIn),
-    checkOut: dateOnly(invite.checkOut),
+    checkIn: invite.checkIn,
+    checkOut: invite.checkOut,
     purpose: invite.purpose,
     status: invite.revokedAt
-      ? "revoked"
-      : invite.status === InviteStatus.OPEN && invite.expiresAt < new Date()
-        ? "expired"
-        : invite.status.toLowerCase(),
+      ? ("revoked" as const)
+      : invite.status === "open" && invite.expiresAt < nowIso
+        ? ("expired" as const)
+        : invite.status,
     expectedGuestCount: invite.expectedGuestCount,
-    expiresAt: invite.expiresAt.toISOString(),
-    createdAt: invite.createdAt.toISOString(),
+    expiresAt: invite.expiresAt,
+    createdAt: invite.createdAt,
     booking: {
       id: booking.id,
       guestName: booking.guestName,
@@ -403,27 +450,19 @@ function inviteSummary(
     hostex: invite.hostexAutomation
       ? {
           channelType: invite.hostexAutomation.channelType,
-          status: invite.hostexAutomation.status.toLowerCase(),
-          dueAt: invite.hostexAutomation.dueAt.toISOString(),
+          status: invite.hostexAutomation.status,
+          dueAt: invite.hostexAutomation.dueAt,
           attempts: invite.hostexAutomation.attempts,
-          sentAt: invite.hostexAutomation.sentAt?.toISOString() ?? null,
-          confirmedAt: invite.hostexAutomation.confirmedAt?.toISOString() ?? null,
+          sentAt: invite.hostexAutomation.sentAt,
+          confirmedAt: invite.hostexAutomation.confirmedAt,
           lastError: invite.hostexAutomation.lastError
         }
       : undefined
   };
 }
 
-function dateOnly(value: Date) {
-  return value.toISOString().slice(0, 10);
-}
-
-function dateValue(value: string) {
-  return new Date(`${value}T00:00:00.000Z`);
-}
-
 function inviteUrl(publicToken: string | null) {
-  if (!publicToken) throw new ConflictException("Invite has no public URL");
+  if (!publicToken) throw conflict("Invite has no public URL");
   return `${requiredEnv("PUBLIC_APP_URL").replace(/\/+$/, "")}/invite/${publicToken}`;
 }
 
@@ -436,6 +475,13 @@ function safeError(error: unknown) {
   return message.replace(/[A-Za-z0-9_-]{24,}/g, "[redacted]").slice(0, 500);
 }
 
+type RegistrationListBooking = {
+  id: string;
+  bookedAt: string | Date | null;
+  createdAt: string | Date;
+  invites: Array<{ createdAt: string | Date; submission: { createdAt: string | Date } | null }>;
+};
+
 export function compareRegistrationBookings(left: RegistrationListBooking, right: RegistrationListBooking) {
   const leftActivity = latestRegistrationActivity(left.invites);
   const rightActivity = latestRegistrationActivity(right.invites);
@@ -444,36 +490,31 @@ export function compareRegistrationBookings(left: RegistrationListBooking, right
     if (rightActivity === null) return -1;
     if (leftActivity !== rightActivity) return rightActivity - leftActivity;
   }
-  const leftBooked = left.bookedAt?.getTime() ?? left.createdAt.getTime();
-  const rightBooked = right.bookedAt?.getTime() ?? right.createdAt.getTime();
+  const leftBooked = toMs(left.bookedAt ?? left.createdAt);
+  const rightBooked = toMs(right.bookedAt ?? right.createdAt);
   if (leftBooked !== rightBooked) return rightBooked - leftBooked;
-  const createdDifference = right.createdAt.getTime() - left.createdAt.getTime();
+  const createdDifference = toMs(right.createdAt) - toMs(left.createdAt);
   return createdDifference || left.id.localeCompare(right.id);
 }
-
-type RegistrationListBooking = {
-  id: string;
-  bookedAt: Date | null;
-  createdAt: Date;
-  invites: Array<{ createdAt: Date; submission: { createdAt: Date } | null }>;
-};
 
 function latestRegistrationActivity(invites: RegistrationListBooking["invites"]) {
   if (!invites.length) return null;
   return Math.max(
-    ...invites.map((invite) =>
-      Math.max(invite.createdAt.getTime(), invite.submission?.createdAt.getTime() ?? 0)
-    )
+    ...invites.map((invite) => Math.max(toMs(invite.createdAt), invite.submission ? toMs(invite.submission.createdAt) : 0))
   );
 }
 
 export function compareRegistrationInvites(
-  left: { id: string; createdAt: Date; submission: { createdAt: Date } | null },
-  right: { id: string; createdAt: Date; submission: { createdAt: Date } | null }
+  left: { id: string; createdAt: string | Date; submission: { createdAt: string | Date } | null },
+  right: { id: string; createdAt: string | Date; submission: { createdAt: string | Date } | null }
 ) {
   return (
-    Math.max(right.createdAt.getTime(), right.submission?.createdAt.getTime() ?? 0) -
-      Math.max(left.createdAt.getTime(), left.submission?.createdAt.getTime() ?? 0) ||
+    Math.max(toMs(right.createdAt), right.submission ? toMs(right.submission.createdAt) : 0) -
+      Math.max(toMs(left.createdAt), left.submission ? toMs(left.submission.createdAt) : 0) ||
     left.id.localeCompare(right.id)
   );
+}
+
+function toMs(value: string | Date) {
+  return typeof value === "string" ? Date.parse(value) : value.getTime();
 }

@@ -1,4 +1,4 @@
-import { BadRequestException } from "@nestjs/common";
+import { HttpError } from "./errors.js";
 import { MAX_UPLOAD_BYTES, parseUploadRequest, safeFileName, uploadKey } from "./upload.js";
 
 describe("parseUploadRequest", () => {
@@ -8,9 +8,9 @@ describe("parseUploadRequest", () => {
       contentType: "image/jpeg",
       size: 1234
     });
-    expect(parseUploadRequest({ filename: "id.pdf", contentType: "application/pdf", size: MAX_UPLOAD_BYTES })).toMatchObject({
-      contentType: "application/pdf"
-    });
+    expect(
+      parseUploadRequest({ filename: "id.pdf", contentType: "application/pdf", size: MAX_UPLOAD_BYTES })
+    ).toMatchObject({ contentType: "application/pdf" });
   });
 
   it.each([
@@ -21,13 +21,15 @@ describe("parseUploadRequest", () => {
     [{ filename: "a.exe", contentType: "application/x-msdownload", size: 10 }],
     [undefined]
   ])("rejects %j", (body) => {
-    expect(() => parseUploadRequest(body)).toThrow(BadRequestException);
+    expect(() => parseUploadRequest(body)).toThrow(HttpError);
   });
 });
 
 describe("uploadKey", () => {
   it("keeps the prefix and strips unsafe characters from the file name", () => {
     expect(safeFileName("my id (1).jpg")).toBe("my_id__1_.jpg");
-    expect(uploadKey("ids/invite-1", "../x y.png")).toMatch(/^ids\/invite-1\/[0-9a-f-]{36}-\.\._x_y\.png$/);
+    expect(uploadKey("ids/invite-1", "../x y.png")).toMatch(
+      /^ids\/invite-1\/[0-9a-f-]{36}-\.\._x_y\.png$/
+    );
   });
 });

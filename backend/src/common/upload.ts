@@ -1,5 +1,5 @@
-import { BadRequestException } from "@nestjs/common";
 import { randomUUID } from "node:crypto";
+import { badRequest } from "./errors.js";
 
 export const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
 
@@ -11,11 +11,11 @@ export function parseUploadRequest(value: unknown): UploadRequest {
   const filename = typeof body.filename === "string" ? body.filename.trim() : "";
   const contentType = typeof body.contentType === "string" ? body.contentType.trim().toLowerCase() : "";
   const size = typeof body.size === "number" ? body.size : Number.NaN;
-  if (!filename || filename.length > 255) throw new BadRequestException("A file name is required");
-  if (!Number.isInteger(size) || size <= 0) throw new BadRequestException("File size is required");
-  if (size > MAX_UPLOAD_BYTES) throw new BadRequestException("Files can be at most 100 MB");
+  if (!filename || filename.length > 255) throw badRequest("A file name is required");
+  if (!Number.isInteger(size) || size <= 0) throw badRequest("File size is required");
+  if (size > MAX_UPLOAD_BYTES) throw badRequest("Files can be at most 100 MB");
   if (!contentType.startsWith("image/") && contentType !== "application/pdf") {
-    throw new BadRequestException("Upload an image or PDF");
+    throw badRequest("Upload an image or PDF");
   }
   return { filename, contentType, size };
 }

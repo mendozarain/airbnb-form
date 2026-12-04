@@ -1,5 +1,4 @@
-// Scheduled and wake-up jobs: each one drains work that is already recorded in Postgres, so a duplicate or
-// late message is harmless.
+// Scheduled and wake-up jobs: each one drains work recorded in Firestore, so a duplicate or late message is harmless.
 export const WAKE_JOBS = [
   "automation.queue",
   "automation.cleanup",
@@ -7,19 +6,15 @@ export const WAKE_JOBS = [
   "chat.queue",
   "hostex.webhooks",
   "hostex.deliveries",
-  "hostex.reconcile",
-  "calendar.dailySync",
-  "pricing.automatic"
+  "hostex.reconcile"
 ] as const;
 
-// Admin actions that outlive an API Gateway request. Each is tracked by a BackgroundJob row.
+// Admin actions that can outlive a single HTTP request. Each is tracked by a BackgroundJob doc.
 export const ADMIN_JOBS = [
   "admin.googleCheck",
   "admin.googleRecover",
   "admin.hostexSync",
-  "admin.bookingsSync",
-  "admin.calendarSync",
-  "admin.pricingApply"
+  "admin.bookingsSync"
 ] as const;
 
 export type WakeJob = (typeof WAKE_JOBS)[number];
@@ -30,7 +25,6 @@ export type JobMessage = {
   job: JobName;
   backgroundJobId?: string;
   data?: Record<string, unknown>;
-  // How many times a drain job has re-enqueued itself; bounds self-chaining.
   hop?: number;
 };
 

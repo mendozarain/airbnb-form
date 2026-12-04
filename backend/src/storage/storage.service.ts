@@ -1,14 +1,4 @@
-import {
-  DeleteObjectCommand,
-  GetObjectCommand,
-  HeadObjectCommand,
-  ListObjectsV2Command,
-  PutObjectCommand,
-  S3Client,
-  type GetObjectCommandOutput
-} from "@aws-sdk/client-s3";
-import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
-import { Injectable } from "@nestjs/common";
+import { Storage, type File } from "@google-cloud/storage";
 import { Readable } from "node:stream";
 import { requiredEnv } from "../config/env.js";
 
@@ -17,121 +7,112 @@ type PutOptions = {
   metadata?: Record<string, string>;
 };
 
-@Injectable()
+export type StoredObject = {
+  Body: Readable;
+  ContentType?: string;
+  ContentLength?: number;
+};
+
 export class StorageService {
-  // Lambda reserves the AWS_* names, so config lives under S3_*. The legacy AWS_* names still work for local
-  // S3-compatible stores. Without explicit keys the SDK default credential chain (the function's IAM role) applies.
-  private readonly bucket = process.env.S3_BUCKET?.trim() || requiredEnv("AWS_S3_BUCKET_NAME");
-  private readonly client = new S3Client({
-    endpoint: process.env.S3_ENDPOINT?.trim() || process.env.AWS_ENDPOINT_URL?.trim() || undefined,
-    region: process.env.S3_REGION?.trim() || process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION || "auto",
-    forcePathStyle: (process.env.S3_URL_STYLE ?? process.env.AWS_S3_URL_STYLE) === "path",
-    ...(process.env.S3_ACCESS_KEY_ID
-      ? {
-          credentials: {
-            accessKeyId: requiredEnv("S3_ACCESS_KEY_ID"),
-            secretAccessKey: requiredEnv("S3_SECRET_ACCESS_KEY")
-          }
-        }
-      : {})
-  });
+  private readonly bucketName =
+    process.env.GCS_BUCKET?.trim() || process.env.S3_BUCKET?.trim() || requiredEnv("GCS_BUCKET");
+  private readonly storage = new Storage();
+
+  private file(key: string): File {
+    return this.storage.bucket(this.bucketName).file(normalizeKey(key));
+  }
 
   async put(key: string, body: Buffer | Uint8Array | string | Readable, options: PutOptions = {}) {
-    await this.client.send(
-      new PutObjectCommand({
-        Bucket: this.bucket,
-        Key: normalizeKey(key),
-        Body: body,
-        ContentType: options.contentType,
-        Metadata: options.metadata
-      })
-    );
-  }
-
-  async get(key: string) {
-    return this.client
-      .send(
-        new GetObjectCommand({
-          Bucket: this.bucket,
-          Key: normalizeKey(key)
-        })
-      )
-      .catch((error) => {
-        if (isNotFound(error)) return null;
-        throw error;
+    const file = this.file(key);
+    const metadata = {
+      ...(options.contentType ? { contentType: options.contentType } : {}),
+      ...(options.metadata ? { metadata: options.metadata } : {})
+    };
+    if (body instanceof Readable) {
+      await new Promise<void>((resolve, reject) => {
+        const writeStream = file.createWriteStream({ resumable: false, metadata });
+        body.on("error", reject);
+        writeStream.on("error", reject);
+        writeStream.on("finish", () => resolve());
+        body.pipe(writeStream);
       });
+      return;
+    }
+    const buf = typeof body === "string" ? Buffer.from(body) : Buffer.from(body);
+    await file.save(buf, { resumable: false, metadata });
   }
 
-  async getBytes(key: string) {
-    const object = await this.get(key);
-    if (!object?.Body) return null;
-    return Buffer.from(await object.Body.transformToByteArray());
+  async get(key: string): Promise<StoredObject | null> {
+    const meta = await this.head(key);
+    if (!meta) return null;
+    return {
+      Body: this.file(key).createReadStream(),
+      ContentType: meta.contentType,
+      ContentLength: meta.size
+    };
   }
 
-  async getJson<T>(key: string) {
+  async getBytes(key: string): Promise<Buffer | null> {
+    try {
+      const [bytes] = await this.file(key).download();
+      return bytes;
+    } catch (error) {
+      if (isNotFound(error)) return null;
+      throw error;
+    }
+  }
+
+  async getJson<T>(key: string): Promise<T | null> {
     const bytes = await this.getBytes(key);
     return bytes ? (JSON.parse(bytes.toString("utf8")) as T) : null;
   }
 
   async head(key: string) {
-    const object = await this.client
-      .send(
-        new HeadObjectCommand({
-          Bucket: this.bucket,
-          Key: normalizeKey(key)
-        })
-      )
-      .catch((error) => {
-        if (isNotFound(error)) return null;
-        throw error;
-      });
-
-    if (!object) return null;
-    return {
-      size: object.ContentLength ?? 0,
-      contentType: object.ContentType,
-      metadata: normalizeMetadata(object.Metadata),
-      lastModified: object.LastModified
-    };
+    try {
+      const [meta] = await this.file(key).getMetadata();
+      return {
+        size: Number(meta.size ?? 0),
+        contentType: typeof meta.contentType === "string" ? meta.contentType : undefined,
+        metadata: normalizeMetadata(meta.metadata as Record<string, string> | undefined),
+        lastModified: typeof meta.updated === "string" ? new Date(meta.updated) : undefined
+      };
+    } catch (error) {
+      if (isNotFound(error)) return null;
+      throw error;
+    }
   }
 
   async delete(key: string) {
-    await this.client.send(
-      new DeleteObjectCommand({
-        Bucket: this.bucket,
-        Key: normalizeKey(key)
-      })
-    );
+    await this.file(key).delete({ ignoreNotFound: true });
   }
 
   async list(prefix: string, cursor?: string) {
-    const response = await this.client.send(
-      new ListObjectsV2Command({
-        Bucket: this.bucket,
-        Prefix: prefix,
-        ContinuationToken: cursor,
-        MaxKeys: 1000
-      })
-    );
+    const [files, nextQuery] = await this.storage.bucket(this.bucketName).getFiles({
+      prefix,
+      pageToken: cursor,
+      maxResults: 1000,
+      autoPaginate: false
+    });
 
     return {
-      objects: (response.Contents ?? []).flatMap((item) =>
-        item.Key
-          ? [
-              {
-                key: item.Key,
-                size: item.Size ?? 0,
-                lastModified: item.LastModified ?? new Date(0)
-              }
-            ]
-          : []
-      ),
-      nextCursor: response.NextContinuationToken
+      objects: files.map((item) => ({
+        key: item.name,
+        size: Number(item.metadata?.size ?? 0),
+        lastModified:
+          typeof item.metadata?.updated === "string" ? new Date(item.metadata.updated) : new Date(0)
+      })),
+      nextCursor: (nextQuery as { pageToken?: string } | undefined)?.pageToken
     };
   }
 
-  // The browser must PUT exactly this content type and byte length, so the signed URL cannot be reused for a
-  // larger or different object. x-amz-meta-* values are hoisted into the URL and need no extra headers.
+  presignPutHeaders(options: { contentType: string; metadata?: Record<string, string> }) {
+    const headers: Record<string, string> = { "Content-Type": options.contentType };
+    for (const [k, v] of Object.entries(options.metadata ?? {})) {
+      if (v !== undefined) headers[`x-goog-meta-${k.toLowerCase()}`] = v;
+    }
+    return headers;
+  }
+
   async presignPut(
     key: string,
     options: {
@@ -141,37 +122,39 @@ export class StorageService {
       expiresInSeconds?: number;
     }
   ) {
-    return getSignedUrl(
-      this.client,
-      new PutObjectCommand({
-        Bucket: this.bucket,
-        Key: normalizeKey(key),
-        ContentType: options.contentType,
-        ContentLength: options.contentLength,
-        Metadata: options.metadata
-      }),
-      { expiresIn: options.expiresInSeconds ?? 300, signableHeaders: new Set(["content-type", "content-length"]) }
-    );
+    const extensionHeaders: Record<string, string> = {};
+    for (const [k, v] of Object.entries(options.metadata ?? {})) {
+      if (v !== undefined) extensionHeaders[`x-goog-meta-${k.toLowerCase()}`] = v;
+    }
+    const [url] = await this.file(key).getSignedUrl({
+      version: "v4",
+      action: "write",
+      expires: Date.now() + (options.expiresInSeconds ?? 300) * 1000,
+      contentType: options.contentType,
+      ...(Object.keys(extensionHeaders).length ? { extensionHeaders } : {})
+    });
+    return url;
   }
 
-  async presignGet(key: string, options: { filename?: string; contentType?: string; expiresInSeconds?: number } = {}) {
-    return getSignedUrl(
-      this.client,
-      new GetObjectCommand({
-        Bucket: this.bucket,
-        Key: normalizeKey(key),
-        ResponseContentType: options.contentType,
-        ResponseContentDisposition: options.filename
-          ? `inline; filename="${options.filename.replace(/["\\\r\n]/g, "_")}"`
-          : undefined
-      }),
-      { expiresIn: options.expiresInSeconds ?? 120 }
-    );
+  async presignGet(
+    key: string,
+    options: { filename?: string; contentType?: string; expiresInSeconds?: number } = {}
+  ) {
+    const [url] = await this.file(key).getSignedUrl({
+      version: "v4",
+      action: "read",
+      expires: Date.now() + (options.expiresInSeconds ?? 120) * 1000,
+      responseType: options.contentType,
+      responseDisposition: options.filename
+        ? `inline; filename="${options.filename.replace(/["\\\r\n]/g, "_")}"`
+        : undefined
+    });
+    return url;
   }
 
-  nodeStream(object: GetObjectCommandOutput) {
+  nodeStream(object: StoredObject) {
     if (!object.Body) throw new Error("Stored object has no body");
-    return object.Body as Readable;
+    return object.Body;
   }
 }
 
@@ -183,15 +166,18 @@ function normalizeKey(key: string) {
 
 function normalizeMetadata(metadata?: Record<string, string>): Record<string, string> {
   if (!metadata) return {};
+  const entries = Object.fromEntries(
+    Object.entries(metadata).map(([k, v]) => [k, String(v)])
+  );
   return {
-    ...metadata,
-    originalName: metadata.originalName ?? metadata.originalname,
-    savedAt: metadata.savedAt ?? metadata.savedat,
-    checkedAt: metadata.checkedAt ?? metadata.checkedat
+    ...entries,
+    originalName: entries.originalName ?? entries.originalname,
+    savedAt: entries.savedAt ?? entries.savedat,
+    checkedAt: entries.checkedAt ?? entries.checkedat
   };
 }
 
 function isNotFound(error: unknown) {
-  const value = error as { name?: string; $metadata?: { httpStatusCode?: number } };
-  return value.name === "NoSuchKey" || value.name === "NotFound" || value.$metadata?.httpStatusCode === 404;
+  const value = error as { code?: number | string; status?: number };
+  return value?.code === 404 || value?.code === "ENOENT" || value?.status === 404;
 }

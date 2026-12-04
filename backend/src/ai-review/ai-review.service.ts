@@ -1,21 +1,25 @@
-import { ConflictException, Injectable, Logger, NotFoundException, Optional } from "@nestjs/common";
-import { Cron, CronExpression } from "@nestjs/schedule";
-import { AuditService, type AuditActor } from "../audit/audit.service.js";
-import { EmailService } from "../automation/email.service.js";
-import { AiReviewStatus, SubmissionStatus } from "../generated/prisma/enums.js";
-import { JobDispatcher } from "../jobs/job.dispatcher.js";
-import { PrismaService } from "../prisma/prisma.service.js";
-import { AI_REVIEW_MODEL, SettingsService } from "../settings/settings.service.js";
-import { StorageService } from "../storage/storage.service.js";
+import { randomUUID } from "node:crypto";
+import { GoogleAuth } from "google-auth-library";
+import type { SubmissionStatus } from "@cozy-d-714/shared";
+import type { AuditActor, AuditService } from "../audit/audit.service.js";
+import type { EmailService } from "../automation/email.service.js";
 import { dataTable, renderAlertEmail } from "../automation/email-layout.js";
+import { conflict, notFound } from "../common/errors.js";
+import type { FirestoreDb } from "../db/firestore.js";
+import type { AiReviewStatusValue } from "../db/types.js";
+import type { JobDispatcher } from "../jobs/job.dispatcher.js";
+import { AI_REVIEW_MODEL, type SettingsService } from "../settings/settings.service.js";
+import type { StorageService } from "../storage/storage.service.js";
 
-const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
+const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
+const VERTEX_API_BASE = "https://aiplatform.googleapis.com/v1";
 const MAX_AI_FILE_BYTES = 20 * 1024 * 1024;
 const STALE_CHECK_MS = 10 * 60 * 1000;
 const AUTO_DECISION_CONFIDENCE = 0.9;
 
 type ReviewVerdict = "match" | "clear_mismatch" | "uncertain";
 type ModelVerdict = "match" | "mismatch" | "unsure";
+
 export type ReviewResult = {
   guestId: string;
   enteredName: string;
@@ -41,51 +45,54 @@ export type ModelResult = {
   documents: ModelDocument[];
 };
 
-@Injectable()
 export class AiReviewService {
-  private readonly logger = new Logger(AiReviewService.name);
   private processing = false;
+  private readonly googleAuth = new GoogleAuth({ scopes: ["https://www.googleapis.com/auth/cloud-platform"] });
 
   constructor(
-    private readonly prisma: PrismaService,
+    private readonly db: FirestoreDb,
     private readonly storage: StorageService,
     private readonly settings: SettingsService,
     private readonly email: EmailService,
     private readonly audit: AuditService,
-    @Optional() private readonly jobs?: JobDispatcher
+    private readonly jobs?: JobDispatcher
   ) {}
 
-  @Cron(CronExpression.EVERY_MINUTE)
   async processQueue() {
-    if (this.processing || process.env.ENABLE_BACKGROUND_WORKERS === "false") return;
+    if (this.processing) return;
     this.processing = true;
     try {
       if (await this.recoverStaleCheck()) return;
-      const next = await this.prisma.submission.findFirst({
-        where: { status: SubmissionStatus.AI_CHECK_PENDING },
-        orderBy: { createdAt: "asc" },
-        select: { id: true }
-      });
+
+      const snap = await this.db.submissions.where("status", "==", "ai_check_pending").get();
+      const next = snap.docs
+        .map((doc) => doc.data())
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0];
       if (!next) return;
-      const claimed = await this.prisma.submission.updateMany({
-        where: { id: next.id, status: SubmissionStatus.AI_CHECK_PENDING },
-        data: { status: SubmissionStatus.AI_CHECKING }
+
+      const ref = this.db.submissions.doc(next.id);
+      const claimed = await this.db.firestore.runTransaction(async (tx) => {
+        const sub = (await tx.get(ref)).data();
+        if (!sub || sub.status !== "ai_check_pending") return false;
+        const now = new Date().toISOString();
+        tx.update(ref, {
+          status: "ai_checking",
+          aiReview: {
+            status: "checking",
+            model: AI_REVIEW_MODEL,
+            results: sub.aiReview?.results ?? [],
+            error: null,
+            checkedAt: null,
+            notificationSentAt: sub.aiReview?.notificationSentAt ?? null,
+            notificationError: sub.aiReview?.notificationError ?? null,
+            createdAt: sub.aiReview?.createdAt ?? now,
+            updatedAt: now
+          },
+          updatedAt: now
+        });
+        return true;
       });
-      if (!claimed.count) return;
-      await this.prisma.submissionAiReview.upsert({
-        where: { submissionId: next.id },
-        create: {
-          submissionId: next.id,
-          status: AiReviewStatus.CHECKING,
-          model: AI_REVIEW_MODEL
-        },
-        update: {
-          status: AiReviewStatus.CHECKING,
-          model: AI_REVIEW_MODEL,
-          error: null,
-          checkedAt: null
-        }
-      });
+      if (!claimed) return;
       await this.run(next.id);
     } finally {
       this.processing = false;
@@ -93,54 +100,61 @@ export class AiReviewService {
   }
 
   async approveAndQueue(submissionId: string, actor?: AuditActor) {
-    const updated = await this.prisma.submission.updateMany({
-      where: {
-        id: submissionId,
-        status: { in: [SubmissionStatus.REJECTED, SubmissionStatus.AI_REVIEW_REQUIRED] }
-      },
-      data: { status: SubmissionStatus.QUEUED }
-    });
-    if (!updated.count) {
-      const current = await this.prisma.submission.findUnique({
-        where: { id: submissionId },
-        select: { status: true }
-      });
-      if (!current) throw new NotFoundException("Submission not found");
-      if (current.status === SubmissionStatus.QUEUED || current.status === SubmissionStatus.SUBMITTING) {
-        return { ok: true, status: current.status.toLowerCase(), alreadyRunning: true };
+    const ref = this.db.submissions.doc(submissionId);
+    const outcome = await this.db.firestore.runTransaction(async (tx) => {
+      const sub = (await tx.get(ref)).data();
+      if (!sub) throw notFound("Submission not found");
+      if (sub.status === "queued" || sub.status === "submitting") {
+        return { ok: true, status: sub.status, alreadyRunning: true };
       }
-      throw new ConflictException("This AI review cannot be overridden in its current state");
-    }
-    await this.prisma.automationRun.create({
-      data: { submissionId, status: "queued" }
+      if (sub.status !== "rejected" && sub.status !== "ai_review_required") {
+        throw conflict("This AI review cannot be overridden in its current state");
+      }
+      const now = new Date().toISOString();
+      const runs = [
+        ...(sub.runs ?? []),
+        {
+          id: randomUUID(),
+          status: "queued",
+          errorMessage: null,
+          screenshotStorageKey: null,
+          createdAt: now,
+          finishedAt: null
+        }
+      ];
+      tx.update(ref, { status: "queued", runs, updatedAt: now });
+      return { ok: true, status: "queued" as const };
     });
-    await this.audit.record(actor, "ai_id_check.overridden", "submission", submissionId, {
-      status: "queued"
-    });
+
+    if (outcome.alreadyRunning) return outcome;
+    await this.audit.record(actor, "ai_id_check.overridden", "submission", submissionId, { status: "queued" });
     await this.jobs?.enqueue("automation.queue");
-    return { ok: true, status: "queued" };
+    return outcome;
   }
 
   async retry(submissionId: string, actor?: AuditActor) {
-    const updated = await this.prisma.submission.updateMany({
-      where: {
-        id: submissionId,
-        status: { in: [SubmissionStatus.REJECTED, SubmissionStatus.AI_REVIEW_REQUIRED] }
-      },
-      data: { status: SubmissionStatus.AI_CHECK_PENDING }
-    });
-    if (!updated.count) throw new ConflictException("This AI check cannot be retried in its current state");
-    await this.prisma.submissionAiReview.upsert({
-      where: { submissionId },
-      create: { submissionId, status: AiReviewStatus.PENDING, model: AI_REVIEW_MODEL },
-      update: {
-        status: AiReviewStatus.PENDING,
-        model: AI_REVIEW_MODEL,
-        error: null,
-        checkedAt: null,
-        notificationSentAt: null,
-        notificationError: null
+    const ref = this.db.submissions.doc(submissionId);
+    await this.db.firestore.runTransaction(async (tx) => {
+      const sub = (await tx.get(ref)).data();
+      if (!sub || (sub.status !== "rejected" && sub.status !== "ai_review_required")) {
+        throw conflict("This AI check cannot be retried in its current state");
       }
+      const now = new Date().toISOString();
+      tx.update(ref, {
+        status: "ai_check_pending",
+        aiReview: {
+          status: "pending",
+          model: AI_REVIEW_MODEL,
+          results: [],
+          error: null,
+          checkedAt: null,
+          notificationSentAt: null,
+          notificationError: null,
+          createdAt: sub.aiReview?.createdAt ?? now,
+          updatedAt: now
+        },
+        updatedAt: now
+      });
     });
     await this.audit.record(actor, "ai_id_check.retried", "submission", submissionId);
     await this.jobs?.enqueue("aiReview.queue");
@@ -148,17 +162,13 @@ export class AiReviewService {
   }
 
   async retryNotification(submissionId: string, actor?: AuditActor) {
-    const submission = await this.prisma.submission.findUnique({
-      where: { id: submissionId },
-      include: { aiReview: true }
-    });
-    if (!submission) throw new NotFoundException("Submission not found");
+    const submission = (await this.db.submissions.doc(submissionId).get()).data();
+    if (!submission) throw notFound("Submission not found");
     if (
       !submission.aiReview ||
-      (submission.status !== SubmissionStatus.REJECTED &&
-        submission.status !== SubmissionStatus.AI_REVIEW_REQUIRED)
+      (submission.status !== "rejected" && submission.status !== "ai_review_required")
     ) {
-      throw new ConflictException("This submission does not have an AI review notification to retry");
+      throw conflict("This submission does not have an AI review notification to retry");
     }
     await this.sendNotification(submissionId);
     await this.audit.record(actor, "ai_id_check.notification_retried", "submission", submissionId);
@@ -166,24 +176,20 @@ export class AiReviewService {
   }
 
   private async run(submissionId: string) {
-    const submission = await this.prisma.submission.findUnique({
-      where: { id: submissionId },
-      include: {
-        guests: {
-          where: { requiresId: true },
-          orderBy: { createdAt: "asc" },
-          include: { files: { orderBy: { createdAt: "asc" }, take: 1 } }
-        }
-      }
-    });
+    const submission = (await this.db.submissions.doc(submissionId).get()).data();
     if (!submission) throw new Error("Submission not found");
+
+    const guestsToCheck = [...submission.guests]
+      .filter((g) => g.requiresId)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 
     const results: ReviewResult[] = [];
     let processingError: string | null = null;
     if (await this.settings.isAiIdCheckEnabled()) {
-      for (const guest of submission.guests) {
+      for (const guest of guestsToCheck) {
         try {
-          results.push(await this.reviewGuest(guest));
+          const orderedFiles = [...guest.files].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+          results.push(await this.reviewGuest({ ...guest, files: orderedFiles }));
         } catch (error) {
           const reason = error instanceof Error ? error.message : "AI review failed";
           processingError ??= reason;
@@ -202,48 +208,51 @@ export class AiReviewService {
     }
 
     if (results.some((result) => result.verdict === "clear_mismatch")) {
-      await this.finish(
-        submissionId,
-        AiReviewStatus.REJECTED,
-        SubmissionStatus.REJECTED,
-        results,
-        processingError
-      );
+      await this.finish(submissionId, "rejected", "rejected", results, processingError);
       await this.sendNotification(submissionId).catch(() => undefined);
       return;
     }
     if (results.some((result) => result.verdict === "uncertain")) {
-      await this.finish(
-        submissionId,
-        AiReviewStatus.REVIEW_REQUIRED,
-        SubmissionStatus.AI_REVIEW_REQUIRED,
-        results,
-        processingError
-      );
+      await this.finish(submissionId, "review_required", "ai_review_required", results, processingError);
       await this.sendNotification(submissionId).catch(() => undefined);
       return;
     }
 
     const autoQueue = await this.settings.isAutoQueueEnabled();
-    await this.prisma.$transaction(async (tx) => {
-      await tx.submissionAiReview.update({
-        where: { submissionId },
-        data: {
-          status: AiReviewStatus.PASSED,
-          results: results as never,
+    const ref = this.db.submissions.doc(submissionId);
+    await this.db.firestore.runTransaction(async (tx) => {
+      const sub = (await tx.get(ref)).data();
+      if (!sub) return;
+      const now = new Date().toISOString();
+      const runs = autoQueue
+        ? [
+            ...(sub.runs ?? []),
+            {
+              id: randomUUID(),
+              status: "queued",
+              errorMessage: null,
+              screenshotStorageKey: null,
+              createdAt: now,
+              finishedAt: null
+            }
+          ]
+        : sub.runs ?? [];
+      tx.update(ref, {
+        status: autoQueue ? "queued" : "ready_for_review",
+        aiReview: {
+          status: "passed",
+          model: sub.aiReview?.model ?? AI_REVIEW_MODEL,
+          results,
           error: null,
-          checkedAt: new Date()
-        }
+          checkedAt: now,
+          notificationSentAt: sub.aiReview?.notificationSentAt ?? null,
+          notificationError: sub.aiReview?.notificationError ?? null,
+          createdAt: sub.aiReview?.createdAt ?? now,
+          updatedAt: now
+        },
+        runs,
+        updatedAt: now
       });
-      await tx.submission.update({
-        where: { id: submissionId },
-        data: {
-          status: autoQueue ? SubmissionStatus.QUEUED : SubmissionStatus.READY_FOR_REVIEW
-        }
-      });
-      if (autoQueue) {
-        await tx.automationRun.create({ data: { submissionId, status: "queued" } });
-      }
     });
     await this.audit.record(undefined, "ai_id_check.passed", "submission", submissionId, {
       guestCount: results.length,
@@ -268,151 +277,144 @@ export class AiReviewService {
     }
     const bytes = await this.storage.getBytes(file.storageKey);
     if (!bytes) return uncertain(guest, "ID file is missing from storage");
-    const model = await this.callOpenRouter(file, bytes, isPdf, guest.fullName);
+    const model = await this.callGemini(file, bytes, isPdf, guest.fullName);
     return classifyModelResult(guest.id, guest.fullName, model);
   }
 
-  private async callOpenRouter(
+  private async callGemini(
     file: { filename: string; contentType: string },
     bytes: Uint8Array,
     isPdf: boolean,
     enteredName: string
   ): Promise<ModelResult> {
-    const apiKey = process.env.OPENROUTER_API_KEY?.trim();
-    if (!apiKey) throw new Error("OpenRouter API key is not configured");
-    const mime = isPdf ? "application/pdf" : file.contentType;
-    const dataUrl = `data:${mime};base64,${Buffer.from(bytes).toString("base64")}`;
-    const attachment = isPdf
-      ? { type: "file", file: { filename: file.filename, file_data: dataUrl } }
-      : { type: "image_url", image_url: { url: dataUrl } };
+    const vertexProject = process.env.GCP_VERTEX_PROJECT?.trim();
+    const apiKey = process.env.GEMINI_API_KEY?.trim();
+    if (!vertexProject && !apiKey) throw new Error("Vertex AI project or Gemini API key is not configured");
+    const mimeType = isPdf ? "application/pdf" : file.contentType;
+    let url: string;
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    let secretToRedact = apiKey ?? "";
+    if (vertexProject) {
+      const location = process.env.GCP_VERTEX_LOCATION?.trim() || "global";
+      const host = location === "global" ? VERTEX_API_BASE : `https://${location}-aiplatform.googleapis.com/v1`;
+      url = `${host}/projects/${encodeURIComponent(vertexProject)}/locations/${encodeURIComponent(location)}/publishers/google/models/${encodeURIComponent(AI_REVIEW_MODEL)}:generateContent`;
+      const accessToken = await this.googleAuth.getAccessToken();
+      if (!accessToken) throw new Error("Could not obtain Google Cloud access token for Vertex AI");
+      headers.authorization = `Bearer ${accessToken}`;
+      secretToRedact = accessToken;
+    } else {
+      url = `${GEMINI_API_BASE}/${encodeURIComponent(AI_REVIEW_MODEL)}:generateContent`;
+      headers["x-goog-api-key"] = apiKey!;
+    }
     const body = {
-      model: AI_REVIEW_MODEL,
-      temperature: 0,
-      messages: [
+      contents: [
         {
           role: "user",
-          content: [
-            {
-              type: "text",
-              text: reviewPrompt(enteredName)
-            },
-            attachment
+          parts: [
+            { text: reviewPrompt(enteredName) },
+            { inlineData: { mimeType, data: Buffer.from(bytes).toString("base64") } }
           ]
         }
       ],
-      response_format: {
-        type: "json_schema",
-        json_schema: {
-          name: "guest_id_review",
-          strict: true,
-          schema: {
-            type: "object",
-            additionalProperties: false,
-            required: ["image_readable", "verdict", "confidence", "reason", "documents"],
-            properties: {
-              image_readable: { type: "boolean" },
-              verdict: { type: "string", enum: ["match", "mismatch", "unsure"] },
-              confidence: { type: "number", minimum: 0, maximum: 1 },
-              reason: { type: "string", maxLength: 500 },
-              documents: {
-                type: "array",
-                maxItems: 20,
-                items: {
-                  type: "object",
-                  additionalProperties: false,
-                  required: ["appears_photo_id", "name_as_printed", "belongs_to_guest"],
-                  properties: {
-                    appears_photo_id: { type: "boolean" },
-                    name_as_printed: { type: ["string", "null"] },
-                    belongs_to_guest: { type: "boolean" }
-                  }
+      generationConfig: {
+        temperature: 0,
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: "OBJECT",
+          required: ["image_readable", "verdict", "confidence", "reason", "documents"],
+          properties: {
+            image_readable: { type: "BOOLEAN" },
+            verdict: { type: "STRING", enum: ["match", "mismatch", "unsure"] },
+            confidence: { type: "NUMBER" },
+            reason: { type: "STRING" },
+            documents: {
+              type: "ARRAY",
+              items: {
+                type: "OBJECT",
+                required: ["appears_photo_id", "name_as_printed", "belongs_to_guest"],
+                properties: {
+                  appears_photo_id: { type: "BOOLEAN" },
+                  name_as_printed: { type: "STRING", nullable: true },
+                  belongs_to_guest: { type: "BOOLEAN" }
                 }
               }
             }
           }
         }
-      },
-      provider: { zdr: true, data_collection: "deny", require_parameters: true },
-      ...(isPdf ? { plugins: [{ id: "file-parser", pdf: { engine: "native" } }] } : {})
+      }
     };
 
     let lastError: Error | null = null;
     for (let attempt = 1; attempt <= 3; attempt += 1) {
       try {
-        const response = await fetch(OPENROUTER_URL, {
+        const response = await fetch(url, {
           method: "POST",
-          headers: {
-            authorization: `Bearer ${apiKey}`,
-            "content-type": "application/json",
-            "HTTP-Referer": process.env.PUBLIC_APP_URL?.trim() || "https://cozy-d714.app",
-            "X-Title": "Cozy D-714 guest ID review"
-          },
+          headers,
           body: JSON.stringify(body),
-          signal: AbortSignal.timeout(30000)
+          signal: AbortSignal.timeout(30_000)
         });
         const raw = await response.text();
         const payload = parseJson(raw);
         if (!response.ok) {
-          const detail = providerErrorForLog(payload, raw, apiKey);
-          this.logger.error(
+          const detail = providerErrorForLog(payload, raw, secretToRedact);
+          console.error(
             detail
-              ? `OpenRouter request failed (${response.status}): ${detail}`
-              : `OpenRouter request failed (${response.status})`
+              ? `[AiReviewService] Gemini request failed (${response.status}): ${detail}`
+              : `[AiReviewService] Gemini request failed (${response.status})`
           );
-          throw new Error(`OpenRouter request failed (${response.status})`);
+          throw new Error(`Gemini request failed (${response.status})`);
         }
         return parseModelResult(payload);
       } catch (error) {
-        lastError = error instanceof Error ? error : new Error("OpenRouter request failed");
+        lastError = error instanceof Error ? error : new Error("Gemini request failed");
       }
     }
-    throw lastError ?? new Error("OpenRouter request failed");
+    throw lastError ?? new Error("Gemini request failed");
   }
 
   private async finish(
     submissionId: string,
-    reviewStatus: AiReviewStatus,
+    reviewStatus: AiReviewStatusValue,
     submissionStatus: SubmissionStatus,
     results: ReviewResult[],
     error: string | null
   ) {
-    await this.prisma.$transaction([
-      this.prisma.submissionAiReview.update({
-        where: { submissionId },
-        data: {
+    const ref = this.db.submissions.doc(submissionId);
+    await this.db.firestore.runTransaction(async (tx) => {
+      const sub = (await tx.get(ref)).data();
+      if (!sub) return;
+      const now = new Date().toISOString();
+      tx.update(ref, {
+        status: submissionStatus,
+        aiReview: {
           status: reviewStatus,
-          results: results as never,
+          model: sub.aiReview?.model ?? AI_REVIEW_MODEL,
+          results,
           error,
-          checkedAt: new Date(),
+          checkedAt: now,
           notificationSentAt: null,
-          notificationError: null
-        }
-      }),
-      this.prisma.submission.update({ where: { id: submissionId }, data: { status: submissionStatus } })
-    ]);
-    await this.audit.record(
-      undefined,
-      `ai_id_check.${reviewStatus.toLowerCase()}`,
-      "submission",
-      submissionId,
-      {
-        guestCount: results.length,
-        error
-      }
-    );
+          notificationError: null,
+          createdAt: sub.aiReview?.createdAt ?? now,
+          updatedAt: now
+        },
+        updatedAt: now
+      });
+    });
+    await this.audit.record(undefined, `ai_id_check.${reviewStatus}`, "submission", submissionId, {
+      guestCount: results.length,
+      error
+    });
   }
 
   private async sendNotification(submissionId: string) {
-    const submission = await this.prisma.submission.findUnique({
-      where: { id: submissionId },
-      include: { aiReview: true }
-    });
+    const ref = this.db.submissions.doc(submissionId);
+    const submission = (await ref.get()).data();
     if (!submission?.aiReview) throw new Error("AI review not found");
+
     const results = readStoredResults(submission.aiReview.results);
     const reviewEmail = await this.settings.getAiReviewEmail();
     const link = `${(process.env.PUBLIC_APP_URL ?? "").replace(/\/+$/, "")}/admin/submissions/${submissionId}`;
-    const title =
-      submission.status === SubmissionStatus.REJECTED ? "AI ID check rejected" : "AI ID check needs review";
+    const title = submission.status === "rejected" ? "AI ID check rejected" : "AI ID check needs review";
     const rows = results.map((result) => [
       escapeHtml(result.enteredName),
       escapeHtml(result.extractedNames.join(", ") || "—"),
@@ -422,33 +424,36 @@ export class AiReviewService {
     const html = renderAlertEmail({
       title,
       intro: `Submission ${escapeHtml(submissionId)} requires your attention.`,
-      bodyHtml: `${dataTable(["Entered name", "All extracted names", "Matched name", "Finding"], rows)}<p style="margin:16px 0 0;color:#5d6478;font-family:Arial,'Segoe UI',Helvetica,sans-serif;font-size:14px;line-height:20px;">Model: ${escapeHtml(submission.aiReview.model)}<br />Checked: ${escapeHtml(submission.aiReview.checkedAt?.toISOString() ?? "unknown")}</p>`,
+      bodyHtml: `${dataTable(["Entered name", "All extracted names", "Matched name", "Finding"], rows)}<p style="margin:16px 0 0;color:#5d6478;font-family:Arial,'Segoe UI',Helvetica,sans-serif;font-size:14px;line-height:20px;">Model: ${escapeHtml(submission.aiReview.model)}<br />Checked: ${escapeHtml(submission.aiReview.checkedAt ?? "unknown")}</p>`,
       cta: { href: escapeHtml(link), label: "Open registration review" }
     });
     try {
       await this.email.sendMessage({ to: reviewEmail, subject: `${title}: ${submission.guestEmail}`, html });
-      await this.prisma.submissionAiReview.update({
-        where: { submissionId },
-        data: { notificationSentAt: new Date(), notificationError: null }
+      const now = new Date().toISOString();
+      await ref.update({
+        "aiReview.notificationSentAt": now,
+        "aiReview.notificationError": null,
+        "aiReview.updatedAt": now,
+        updatedAt: now
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : "Could not send AI review notification";
-      await this.prisma.submissionAiReview.update({
-        where: { submissionId },
-        data: { notificationError: message }
+      const now = new Date().toISOString();
+      await ref.update({
+        "aiReview.notificationError": message,
+        "aiReview.updatedAt": now,
+        updatedAt: now
       });
       throw error;
     }
   }
 
   private async recoverStaleCheck() {
-    const stale = await this.prisma.submission.findFirst({
-      where: {
-        status: SubmissionStatus.AI_CHECKING,
-        aiReview: { updatedAt: { lt: new Date(Date.now() - STALE_CHECK_MS) } }
-      },
-      select: { id: true }
-    });
+    const cutoff = new Date(Date.now() - STALE_CHECK_MS).toISOString();
+    const snap = await this.db.submissions.where("status", "==", "ai_checking").get();
+    const stale = snap.docs
+      .map((doc) => doc.data())
+      .find((s) => (s.aiReview?.updatedAt ?? s.updatedAt) < cutoff);
     if (!stale) return false;
     const result: ReviewResult = {
       guestId: "unknown",
@@ -460,13 +465,7 @@ export class AiReviewService {
       confidence: 0,
       reason: "AI review worker did not finish within 10 minutes"
     };
-    await this.finish(
-      stale.id,
-      AiReviewStatus.REVIEW_REQUIRED,
-      SubmissionStatus.AI_REVIEW_REQUIRED,
-      [result],
-      result.reason
-    );
+    await this.finish(stale.id, "review_required", "ai_review_required", [result], result.reason);
     await this.sendNotification(stale.id).catch(() => undefined);
     return true;
   }
@@ -539,8 +538,6 @@ function printedNameOverlapsGuest(enteredName: string, documents: ModelDocument[
   });
 }
 
-// Model confidence stays at 1.0 even for a partial name, so a mismatch is auto-rejected only when
-// the typed and printed names do not share a surname or two name parts.
 function samePersonName(entered: string, printed: string) {
   const left = nameTokens(entered);
   const right = nameTokens(printed);
@@ -685,12 +682,16 @@ function reviewPrompt(enteredName: string) {
 }
 
 function parseModelResult(payload: unknown): ModelResult {
-  const outer = payload as { choices?: Array<{ message?: { content?: unknown } }> } | null;
-  const content = outer?.choices?.[0]?.message?.content;
-  if (typeof content !== "string") throw new Error("OpenRouter returned an invalid structured response");
+  const outer = payload as {
+    candidates?: Array<{ content?: { parts?: Array<{ text?: unknown }> } }>;
+  } | null;
+  const content = outer?.candidates?.[0]?.content?.parts
+    ?.map((part) => (typeof part.text === "string" ? part.text : ""))
+    .join("")
+    .trim();
+  if (!content) throw new Error("Gemini returned an invalid structured response");
   const value = parseJson(content);
-  if (!value || typeof value !== "object")
-    throw new Error("OpenRouter returned an invalid structured response");
+  if (!value || typeof value !== "object") throw new Error("Gemini returned an invalid structured response");
   const record = value as Record<string, unknown>;
   const verdict = record.verdict;
   const confidence = record.confidence;
@@ -701,7 +702,7 @@ function parseModelResult(payload: unknown): ModelResult {
     !isUnitConfidence(confidence) ||
     typeof record.reason !== "string"
   ) {
-    throw new Error("OpenRouter returned an invalid structured response");
+    throw new Error("Gemini returned an invalid structured response");
   }
   return {
     imageReadable: record.image_readable,
@@ -720,7 +721,7 @@ function parseModelDocument(value: unknown): ModelDocument {
     (typeof item.name_as_printed !== "string" && item.name_as_printed !== null) ||
     typeof item.belongs_to_guest !== "boolean"
   ) {
-    throw new Error("OpenRouter returned an invalid structured response");
+    throw new Error("Gemini returned an invalid structured response");
   }
   return {
     appearsPhotoId: item.appears_photo_id,
@@ -748,10 +749,10 @@ function parseJson(raw: string): unknown {
 }
 
 function providerErrorForLog(payload: unknown, raw: string, apiKey: string) {
-  return redactSensitive(openRouterErrorText(payload) ?? raw, apiKey);
+  return redactSensitive(providerErrorText(payload) ?? raw, apiKey);
 }
 
-function openRouterErrorText(payload: unknown) {
+function providerErrorText(payload: unknown) {
   if (!payload || typeof payload !== "object") return null;
   const record = payload as Record<string, unknown>;
   const error = record.error;
@@ -792,9 +793,11 @@ export function readStoredResults(value: unknown): ReviewResult[] {
               ? (extractedNames[0] ?? null)
               : null,
         verdict:
-          legacy.verdict === "match" || legacy.verdict === "clear_mismatch" ? legacy.verdict : "uncertain",
+          legacy.verdict === "match" || legacy.verdict === "clear_mismatch" || legacy.verdict === "uncertain"
+            ? legacy.verdict
+            : "uncertain",
         confidence: typeof legacy.confidence === "number" ? legacy.confidence : 0,
-        reason: typeof legacy.reason === "string" ? legacy.reason : "Stored AI result needs review"
+        reason: String(legacy.reason ?? "")
       }
     ];
   });
@@ -802,14 +805,16 @@ export function readStoredResults(value: unknown): ReviewResult[] {
 
 function uniqueNames(values: Array<string | null | undefined>) {
   const seen = new Set<string>();
-  return values.flatMap((value) => {
-    const name = value?.trim();
-    if (!name) return [];
-    const key = name.toLocaleLowerCase();
-    if (seen.has(key)) return [];
+  const names: string[] = [];
+  for (const value of values) {
+    const trimmed = value?.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
     seen.add(key);
-    return [name];
-  });
+    names.push(trimmed);
+  }
+  return names;
 }
 
 function escapeHtml(value: string) {

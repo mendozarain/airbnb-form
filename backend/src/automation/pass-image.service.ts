@@ -1,5 +1,4 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { Injectable } from "@nestjs/common";
 import { requiredEnv } from "../config/env.js";
 
 const ENTRANCE_PASS_URL_TTL_SECONDS = 30 * 24 * 60 * 60;
@@ -9,7 +8,6 @@ type EntrancePassTokenPayload = {
   expiresAt: number;
 };
 
-@Injectable()
 export class PassImageService {
   createUrl(storageKey: string, now = new Date()) {
     if (!isEntrancePassStorageKey(storageKey)) {
@@ -62,7 +60,8 @@ export class PassImageService {
   }
 
   private sign(encodedPayload: string) {
-    return createHmac("sha256", requiredEnv("BETTER_AUTH_SECRET")).update(encodedPayload).digest("base64url");
+    const secret = process.env.PASS_IMAGE_SECRET?.trim() || requiredEnv("BETTER_AUTH_SECRET");
+    return createHmac("sha256", secret).update(encodedPayload).digest("base64url");
   }
 }
 

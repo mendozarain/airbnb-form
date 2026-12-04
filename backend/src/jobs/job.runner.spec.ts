@@ -1,96 +1,90 @@
 import { jest } from "@jest/globals";
-import { AiReviewService } from "../ai-review/ai-review.service.js";
-import { AutomationService } from "../automation/automation.service.js";
-import { EntrancePassChatService } from "../automation/entrance-pass-chat.service.js";
-import { HostexService } from "../hostex/hostex.service.js";
-import { CalendarService } from "../pricing/calendar.service.js";
-import { PricingService } from "../pricing/pricing.service.js";
-import { GoogleSessionRecoveryService } from "../settings/google-session-recovery.service.js";
-import { GoogleSessionService } from "../settings/google-session.service.js";
+import { createMemoryFirestoreDb } from "../db/firestore.mock.js";
 import { JobRunner } from "./job.runner.js";
 
 const fn = () => jest.fn<(...args: unknown[]) => Promise<unknown>>().mockResolvedValue(undefined);
 
-function fixture(overrides: { queued?: number; pending?: number; mayRun?: boolean } = {}) {
-  const services = new Map<unknown, Record<string, ReturnType<typeof fn>>>([
-    [AutomationService, { processQueue: fn(), cleanup: fn() }],
-    [AiReviewService, { processQueue: fn() }],
-    [EntrancePassChatService, { processQueue: fn() }],
-    [
-      HostexService,
-      { processWebhookEvents: fn(), processDeliveryQueue: fn(), scheduledReservationSync: fn(), syncNow: fn() }
-    ],
-    [CalendarService, { hourlyFallback: fn(), sync: fn() }],
-    [PricingService, { automaticPricing: fn(), apply: fn() }],
-    [GoogleSessionRecoveryService, { queueMayRun: fn(), markResolved: fn(), retry: fn() }],
-    [GoogleSessionService, { check: fn() }]
-  ]);
-  services.get(GoogleSessionRecoveryService)!.queueMayRun.mockResolvedValue(overrides.mayRun ?? true);
+async function fixture(overrides: { queued?: number; pending?: number; mayRun?: boolean } = {}) {
+  const { db } = createMemoryFirestoreDb();
+  for (let i = 0; i < (overrides.queued ?? 0); i += 1) {
+    await db.submissions.doc(`q-${i}`).set({ id: `q-${i}`, status: "queued" } as never);
+  }
+  for (let i = 0; i < (overrides.pending ?? 0); i += 1) {
+    await db.submissions.doc(`p-${i}`).set({ id: `p-${i}`, status: "ai_check_pending" } as never);
+  }
+
+  const automation = { processQueue: fn(), cleanup: fn() };
+  const aiReview = { processQueue: fn() };
+  const chat = { processQueue: fn() };
+  const hostex = {
+    processWebhookEvents: fn(),
+    processDeliveryQueue: fn(),
+    scheduledReservationSync: fn(),
+    syncNow: fn()
+  };
+  const googleRecovery = { queueMayRun: fn().mockResolvedValue(overrides.mayRun ?? true), markResolved: fn(), retry: fn() };
+  const google = { check: fn() };
   const dispatcher = { enqueue: fn(), registerLocalHandler: jest.fn() };
   const background = {
     track: jest.fn<(id: string, work: () => Promise<unknown>) => Promise<void>>(async (_id, work) => {
       await work();
     })
   };
-  const prisma = {
-    submission: {
-      count: jest
-        .fn<(args: { where: { status: string } }) => Promise<number>>()
-        .mockImplementation(({ where }) =>
-          Promise.resolve(where.status === "QUEUED" ? (overrides.queued ?? 0) : (overrides.pending ?? 0))
-        )
-    }
-  };
-  const moduleRef = { get: (token: unknown) => services.get(token) };
-  const runner = new JobRunner(moduleRef as never, dispatcher as never, background as never, prisma as never);
-  return { runner, services, dispatcher, background };
+
+  const runner = new JobRunner({
+    db,
+    dispatcher: dispatcher as never,
+    background: background as never,
+    automation: automation as never,
+    aiReview: aiReview as never,
+    chat: chat as never,
+    hostex: hostex as never,
+    google: google as never,
+    googleRecovery: googleRecovery as never
+  });
+  return { runner, automation, aiReview, chat, hostex, google, googleRecovery, dispatcher, background };
 }
 
 describe("JobRunner", () => {
-  it("routes wake-up jobs to the existing service methods", async () => {
-    const { runner, services } = fixture();
+  it("routes wake-up jobs to the service methods", async () => {
+    const { runner, hostex, automation } = await fixture();
     await runner.run({ job: "hostex.webhooks" });
     await runner.run({ job: "hostex.deliveries" });
-    await runner.run({ job: "calendar.dailySync" });
-    await runner.run({ job: "pricing.automatic" });
     await runner.run({ job: "automation.cleanup" });
 
-    expect(services.get(HostexService)!.processWebhookEvents).toHaveBeenCalledTimes(1);
-    expect(services.get(HostexService)!.processDeliveryQueue).toHaveBeenCalledTimes(1);
-    expect(services.get(CalendarService)!.hourlyFallback).toHaveBeenCalledTimes(1);
-    expect(services.get(PricingService)!.automaticPricing).toHaveBeenCalledTimes(1);
-    expect(services.get(AutomationService)!.cleanup).toHaveBeenCalledTimes(1);
+    expect(hostex.processWebhookEvents).toHaveBeenCalledTimes(1);
+    expect(hostex.processDeliveryQueue).toHaveBeenCalledTimes(1);
+    expect(automation.cleanup).toHaveBeenCalledTimes(1);
   });
 
   it("re-enqueues the automation drain while submissions are still queued and Google is usable", async () => {
-    const { runner, dispatcher, services } = fixture({ queued: 2 });
+    const { runner, dispatcher, automation } = await fixture({ queued: 2 });
     await runner.run({ job: "automation.queue", hop: 3 });
 
-    expect(services.get(AutomationService)!.processQueue).toHaveBeenCalledTimes(1);
+    expect(automation.processQueue).toHaveBeenCalledTimes(1);
     expect(dispatcher.enqueue).toHaveBeenCalledWith("automation.queue", { hop: 4, delaySeconds: 2 });
   });
 
   it("does not chain while Google recovery is blocking the queue, or past the hop limit", async () => {
-    const blocked = fixture({ queued: 2, mayRun: false });
+    const blocked = await fixture({ queued: 2, mayRun: false });
     await blocked.runner.run({ job: "automation.queue" });
     expect(blocked.dispatcher.enqueue).not.toHaveBeenCalled();
 
-    const exhausted = fixture({ queued: 2 });
+    const exhausted = await fixture({ queued: 2 });
     await exhausted.runner.run({ job: "automation.queue", hop: 25 });
     expect(exhausted.dispatcher.enqueue).not.toHaveBeenCalled();
   });
 
   it("chains the AI review drain while checks are pending", async () => {
-    const { runner, dispatcher } = fixture({ pending: 1 });
+    const { runner, dispatcher } = await fixture({ pending: 1 });
     await runner.run({ job: "aiReview.queue" });
     expect(dispatcher.enqueue).toHaveBeenCalledWith("aiReview.queue", { hop: 1, delaySeconds: 2 });
   });
 
   it("reconcile covers a missed webhook and wakes the submission queues", async () => {
-    const { runner, dispatcher, services } = fixture();
+    const { runner, dispatcher, hostex } = await fixture();
     await runner.run({ job: "hostex.reconcile" });
 
-    const hostex = services.get(HostexService)!;
     expect(hostex.scheduledReservationSync).toHaveBeenCalled();
     expect(hostex.processWebhookEvents).toHaveBeenCalled();
     expect(hostex.processDeliveryQueue).toHaveBeenCalled();
@@ -98,24 +92,14 @@ describe("JobRunner", () => {
     expect(dispatcher.enqueue).toHaveBeenCalledWith("automation.queue");
   });
 
-  it("tracks admin jobs and passes their data through", async () => {
-    const { runner, background, services } = fixture();
-    await runner.run({
-      job: "admin.pricingApply",
-      backgroundJobId: "job-1",
-      data: { runId: "run-1", actor: { id: "user-1", email: "admin@example.com" } }
-    });
-    await runner.run({ job: "admin.calendarSync", backgroundJobId: "job-2", data: { start: "2026-10-01", end: "2026-10-31" } });
+  it("tracks admin jobs and marks Google session resolved after a valid check", async () => {
+    const { runner, background, google, googleRecovery, hostex } = await fixture();
+    google.check.mockResolvedValue({ valid: true });
+    await runner.run({ job: "admin.googleCheck", backgroundJobId: "job-1" });
+    await runner.run({ job: "admin.hostexSync", backgroundJobId: "job-2" });
 
-    expect(background.track).toHaveBeenCalledWith("job-1", expect.any(Function));
-    expect(services.get(PricingService)!.apply).toHaveBeenCalledWith("run-1", { id: "user-1", email: "admin@example.com" });
-    expect(services.get(CalendarService)!.sync).toHaveBeenCalledWith("2026-10-01", "2026-10-31");
-  });
-
-  it("marks the Google session resolved after a valid check", async () => {
-    const { runner, services } = fixture();
-    services.get(GoogleSessionService)!.check.mockResolvedValue({ valid: true });
-    await runner.run({ job: "admin.googleCheck", backgroundJobId: "job-3" });
-    expect(services.get(GoogleSessionRecoveryService)!.markResolved).toHaveBeenCalled();
+    expect(background.track).toHaveBeenCalledTimes(2);
+    expect(googleRecovery.markResolved).toHaveBeenCalledTimes(1);
+    expect(hostex.syncNow).toHaveBeenCalledTimes(1);
   });
 });

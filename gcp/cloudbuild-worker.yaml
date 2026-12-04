@@ -1,0 +1,11 @@
+steps:
+  - name: "gcr.io/cloud-builders/docker"
+    args:
+      - "build"
+      - "-f"
+      - "backend/Dockerfile.worker"
+      - "-t"
+      - "asia-southeast1-docker.pkg.dev/$PROJECT_ID/cozy/worker:latest"
+      - "."
+images:
+  - "asia-southeast1-docker.pkg.dev/$PROJECT_ID/cozy/worker:latest"
