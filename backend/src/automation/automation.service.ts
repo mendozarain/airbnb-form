@@ -110,14 +110,22 @@ export class AutomationService {
     let deliveryId: string | undefined;
     let emailAccepted = false;
     try {
-      const screenshot = await this.storage.head(run.screenshotStorageKey);
-      if (!screenshot) throw new Error("Entrance pass screenshot is missing from storage");
+      const screenshotBytes = await this.storage.getBytes(run.screenshotStorageKey);
+      if (!screenshotBytes) throw new Error("Entrance pass screenshot is missing from storage");
       deliveryId = (await this.chat.prepare(submissionId)).id;
       await this.email.sendEntrancePass(
         submission.guestEmail,
         await this.settings.getEmailTemplate(parsePurpose(submission.purpose)),
         this.passImages.createUrl(run.screenshotStorageKey),
-        { guests: submission.guests, purpose: submission.purpose }
+        {
+          guests: submission.guests,
+          purpose: submission.purpose,
+          attachment: {
+            filename: "matina-enclaves-entrance-pass.png",
+            contentType: "image/png",
+            bytes: screenshotBytes
+          }
+        }
       );
       emailAccepted = true;
       await this.chat.emailSent(deliveryId);
@@ -182,14 +190,22 @@ export class AutomationService {
       if (result.ok && result.screenshotKey) {
         let deliveryId: string | undefined;
         try {
-          const screenshot = await this.storage.head(result.screenshotKey);
-          if (!screenshot) throw new Error("Entrance pass screenshot is missing from storage");
+          const screenshotBytes = await this.storage.getBytes(result.screenshotKey);
+          if (!screenshotBytes) throw new Error("Entrance pass screenshot is missing from storage");
           deliveryId = (await this.chat.prepare(submissionId)).id;
           await this.email.sendEntrancePass(
             submission.guestEmail,
             await this.settings.getEmailTemplate(submission.purpose),
             this.passImages.createUrl(result.screenshotKey),
-            { guests: submission.guests, purpose: submission.purpose }
+            {
+              guests: submission.guests,
+              purpose: submission.purpose,
+              attachment: {
+                filename: "matina-enclaves-entrance-pass.png",
+                contentType: "image/png",
+                bytes: screenshotBytes
+              }
+            }
           );
           status = SubmissionStatus.SUBMITTED_EMAIL_SENT;
           await this.chat.emailSent(deliveryId);

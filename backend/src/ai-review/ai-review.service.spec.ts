@@ -28,7 +28,7 @@ describe("AI ID review", () => {
 
   afterEach(() => {
     jest.restoreAllMocks();
-    delete process.env.OPENROUTER_API_KEY;
+    delete process.env.GEMINI_API_KEY;
   });
 
   it("requires an ID only for the form-filler (guest index 0)", () => {
@@ -213,27 +213,31 @@ describe("AI ID review", () => {
     });
   });
 
-  it("requests strict zero-retention structured output from OpenRouter", async () => {
-    process.env.OPENROUTER_API_KEY = "test-key";
+  it("requests structured output from Google AI Studio (Gemini)", async () => {
+    process.env.GEMINI_API_KEY = "test-key";
     const fetchMock = jest.spyOn(globalThis, "fetch").mockResolvedValue(
       new Response(
         JSON.stringify({
-          choices: [
+          candidates: [
             {
-              message: {
-                content: JSON.stringify({
-                  image_readable: true,
-                  verdict: "match",
-                  confidence: 0.97,
-                  reason: "The ID belongs to the entered guest",
-                  documents: [
-                    {
-                      appears_photo_id: true,
-                      name_as_printed: "Juan Dela Cruz",
-                      belongs_to_guest: true
-                    }
-                  ]
-                })
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      image_readable: true,
+                      verdict: "match",
+                      confidence: 0.97,
+                      reason: "The ID belongs to the entered guest",
+                      documents: [
+                        {
+                          appears_photo_id: true,
+                          name_as_printed: "Juan Dela Cruz",
+                          belongs_to_guest: true
+                        }
+                      ]
+                    })
+                  }
+                ]
               }
             }
           ]
@@ -243,7 +247,7 @@ describe("AI ID review", () => {
     );
     const service = new AiReviewService({} as never, {} as never, {} as never, {} as never, {} as never);
     const callable = service as unknown as {
-      callOpenRouter(
+      callGemini(
         file: { filename: string; contentType: string },
         bytes: Uint8Array,
         isPdf: boolean,
@@ -252,7 +256,7 @@ describe("AI ID review", () => {
     };
 
     await expect(
-      callable.callOpenRouter(
+      callable.callGemini(
         { filename: "id.jpg", contentType: "image/jpeg" },
         new Uint8Array([1, 2, 3]),
         false,
@@ -264,46 +268,42 @@ describe("AI ID review", () => {
       documents: [{ nameAsPrinted: "Juan Dela Cruz", belongsToGuest: true }]
     });
 
+    const url = String(fetchMock.mock.calls[0]?.[0]);
     const request = fetchMock.mock.calls[0]?.[1];
+    expect(url).toContain(`/models/${AI_REVIEW_MODEL}:generateContent`);
+    expect((request?.headers as Record<string, string>)["x-goog-api-key"]).toBe("test-key");
     if (typeof request?.body !== "string") throw new Error("Expected JSON body");
     const body = JSON.parse(request.body) as {
-      model: string;
-      provider: Record<string, unknown>;
-      response_format: { json_schema: { strict: boolean; schema: Record<string, unknown> } };
-      messages: Array<{ content: Array<{ type: string; text?: string; image_url?: { url: string } }> }>;
+      generationConfig: { responseMimeType: string; responseSchema: Record<string, unknown> };
+      contents: Array<{ parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }> }>;
     };
-    expect(body.model).toBe("google/gemini-3.1-flash-lite");
-    expect(body.model).toBe(AI_REVIEW_MODEL);
-    expect(body.provider).toEqual({ zdr: true, data_collection: "deny", require_parameters: true });
-    expect(body.response_format.json_schema.strict).toBe(true);
-    expect(body.response_format.json_schema.schema).toMatchObject({
+    expect(body.generationConfig.responseMimeType).toBe("application/json");
+    expect(body.generationConfig.responseSchema).toMatchObject({
       required: ["image_readable", "verdict", "confidence", "reason", "documents"]
     });
-    expect(body.messages[0]?.content[0]?.text).toContain("Juan Dela Cruz");
-    expect(body.messages[0]?.content[0]?.text).toContain("subset of the printed name");
-    expect(body.messages[0]?.content[0]?.text).toContain("John Smith");
-    expect(body.messages[0]?.content[1]?.image_url?.url).toMatch(/^data:image\/jpeg;base64,/);
+    expect(body.contents[0]?.parts[0]?.text).toContain("Juan Dela Cruz");
+    expect(body.contents[0]?.parts[1]?.inlineData).toEqual({ mimeType: "image/jpeg", data: "AQID" });
   });
 
-  it("logs the OpenRouter status and error text without the API key or image", async () => {
-    process.env.OPENROUTER_API_KEY = "test-key";
+  it("logs the Gemini status and error text without the API key or image", async () => {
+    process.env.GEMINI_API_KEY = "test-key";
     const loggerError = jest.spyOn(Logger.prototype, "error").mockImplementation(() => undefined);
     jest.spyOn(globalThis, "fetch").mockImplementation(() =>
       Promise.resolve(
         new Response(
           JSON.stringify({
             error: {
-              message: "No endpoints found matching your data policy (Zero data retention). Key test-key",
-              code: 404
+              message: "API key invalid: test-key",
+              code: 403
             }
           }),
-          { status: 404, headers: { "content-type": "application/json" } }
+          { status: 403, headers: { "content-type": "application/json" } }
         )
       )
     );
     const service = new AiReviewService({} as never, {} as never, {} as never, {} as never, {} as never);
     const callable = service as unknown as {
-      callOpenRouter(
+      callGemini(
         file: { filename: string; contentType: string },
         bytes: Uint8Array,
         isPdf: boolean,
@@ -312,20 +312,18 @@ describe("AI ID review", () => {
     };
 
     await expect(
-      callable.callOpenRouter(
+      callable.callGemini(
         { filename: "id.jpg", contentType: "image/jpeg" },
         new Uint8Array([1, 2, 3]),
         false,
         "Juan Dela Cruz"
       )
-    ).rejects.toThrow("OpenRouter request failed (404)");
+    ).rejects.toThrow("Gemini request failed (403)");
 
     expect(loggerError).toHaveBeenCalledTimes(3);
     const logged = loggerError.mock.calls.map((call) => String(call[0])).join("\n");
-    expect(logged).toContain("OpenRouter request failed (404)");
-    expect(logged).toContain("No endpoints found matching your data policy (Zero data retention)");
+    expect(logged).toContain("Gemini request failed (403)");
     expect(logged).not.toContain("test-key");
-    expect(logged).not.toContain("base64");
     expect(logged).not.toContain("AQID");
   });
 

@@ -1,4 +1,5 @@
 import { ConflictException, Injectable, Logger, NotFoundException, Optional } from "@nestjs/common";
+import { GoogleAuth } from "google-auth-library";
 import { Cron, CronExpression } from "@nestjs/schedule";
 import { AuditService, type AuditActor } from "../audit/audit.service.js";
 import { EmailService } from "../automation/email.service.js";
@@ -9,7 +10,8 @@ import { AI_REVIEW_MODEL, SettingsService } from "../settings/settings.service.j
 import { StorageService } from "../storage/storage.service.js";
 import { dataTable, renderAlertEmail } from "../automation/email-layout.js";
 
-const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
+const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
+const VERTEX_API_BASE = "https://aiplatform.googleapis.com/v1";
 const MAX_AI_FILE_BYTES = 20 * 1024 * 1024;
 const STALE_CHECK_MS = 10 * 60 * 1000;
 const AUTO_DECISION_CONFIDENCE = 0.9;
@@ -45,6 +47,7 @@ export type ModelResult = {
 export class AiReviewService {
   private readonly logger = new Logger(AiReviewService.name);
   private processing = false;
+  private readonly googleAuth = new GoogleAuth({ scopes: ["https://www.googleapis.com/auth/cloud-platform"] });
 
   constructor(
     private readonly prisma: PrismaService,
@@ -268,105 +271,104 @@ export class AiReviewService {
     }
     const bytes = await this.storage.getBytes(file.storageKey);
     if (!bytes) return uncertain(guest, "ID file is missing from storage");
-    const model = await this.callOpenRouter(file, bytes, isPdf, guest.fullName);
+    const model = await this.callGemini(file, bytes, isPdf, guest.fullName);
     return classifyModelResult(guest.id, guest.fullName, model);
   }
 
-  private async callOpenRouter(
+  private async callGemini(
     file: { filename: string; contentType: string },
     bytes: Uint8Array,
     isPdf: boolean,
     enteredName: string
   ): Promise<ModelResult> {
-    const apiKey = process.env.OPENROUTER_API_KEY?.trim();
-    if (!apiKey) throw new Error("OpenRouter API key is not configured");
-    const mime = isPdf ? "application/pdf" : file.contentType;
-    const dataUrl = `data:${mime};base64,${Buffer.from(bytes).toString("base64")}`;
-    const attachment = isPdf
-      ? { type: "file", file: { filename: file.filename, file_data: dataUrl } }
-      : { type: "image_url", image_url: { url: dataUrl } };
+    const vertexProject = process.env.GCP_VERTEX_PROJECT?.trim();
+    const apiKey = process.env.GEMINI_API_KEY?.trim();
+    if (!vertexProject && !apiKey) throw new Error("Vertex AI project or Gemini API key is not configured");
+    const mimeType = isPdf ? "application/pdf" : file.contentType;
+    let url: string;
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    let secretToRedact = apiKey ?? "";
+    if (vertexProject) {
+      const location = process.env.GCP_VERTEX_LOCATION?.trim() || "global";
+      const host = location === "global" ? VERTEX_API_BASE : `https://${location}-aiplatform.googleapis.com/v1`;
+      url = `${host}/projects/${encodeURIComponent(vertexProject)}/locations/${encodeURIComponent(location)}/publishers/google/models/${encodeURIComponent(AI_REVIEW_MODEL)}:generateContent`;
+      const accessToken = await this.googleAuth.getAccessToken();
+      if (!accessToken) throw new Error("Could not obtain Google Cloud access token for Vertex AI");
+      headers.authorization = `Bearer ${accessToken}`;
+      secretToRedact = accessToken;
+    } else {
+      url = `${GEMINI_API_BASE}/${encodeURIComponent(AI_REVIEW_MODEL)}:generateContent`;
+      headers["x-goog-api-key"] = apiKey!;
+    }
     const body = {
-      model: AI_REVIEW_MODEL,
-      temperature: 0,
-      messages: [
+      contents: [
         {
           role: "user",
-          content: [
+          parts: [
+            { text: reviewPrompt(enteredName) },
             {
-              type: "text",
-              text: reviewPrompt(enteredName)
-            },
-            attachment
+              inlineData: {
+                mimeType,
+                data: Buffer.from(bytes).toString("base64")
+              }
+            }
           ]
         }
       ],
-      response_format: {
-        type: "json_schema",
-        json_schema: {
-          name: "guest_id_review",
-          strict: true,
-          schema: {
-            type: "object",
-            additionalProperties: false,
-            required: ["image_readable", "verdict", "confidence", "reason", "documents"],
-            properties: {
-              image_readable: { type: "boolean" },
-              verdict: { type: "string", enum: ["match", "mismatch", "unsure"] },
-              confidence: { type: "number", minimum: 0, maximum: 1 },
-              reason: { type: "string", maxLength: 500 },
-              documents: {
-                type: "array",
-                maxItems: 20,
-                items: {
-                  type: "object",
-                  additionalProperties: false,
-                  required: ["appears_photo_id", "name_as_printed", "belongs_to_guest"],
-                  properties: {
-                    appears_photo_id: { type: "boolean" },
-                    name_as_printed: { type: ["string", "null"] },
-                    belongs_to_guest: { type: "boolean" }
-                  }
+      generationConfig: {
+        temperature: 0,
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: "OBJECT",
+          required: ["image_readable", "verdict", "confidence", "reason", "documents"],
+          properties: {
+            image_readable: { type: "BOOLEAN" },
+            verdict: { type: "STRING", enum: ["match", "mismatch", "unsure"] },
+            confidence: { type: "NUMBER" },
+            reason: { type: "STRING" },
+            documents: {
+              type: "ARRAY",
+              items: {
+                type: "OBJECT",
+                required: ["appears_photo_id", "name_as_printed", "belongs_to_guest"],
+                properties: {
+                  appears_photo_id: { type: "BOOLEAN" },
+                  name_as_printed: { type: "STRING", nullable: true },
+                  belongs_to_guest: { type: "BOOLEAN" }
                 }
               }
             }
           }
         }
-      },
-      provider: { zdr: true, data_collection: "deny", require_parameters: true },
-      ...(isPdf ? { plugins: [{ id: "file-parser", pdf: { engine: "native" } }] } : {})
+      }
     };
 
     let lastError: Error | null = null;
     for (let attempt = 1; attempt <= 3; attempt += 1) {
       try {
-        const response = await fetch(OPENROUTER_URL, {
+        const response = await fetch(url, {
           method: "POST",
-          headers: {
-            authorization: `Bearer ${apiKey}`,
-            "content-type": "application/json",
-            "HTTP-Referer": process.env.PUBLIC_APP_URL?.trim() || "https://cozy-d714.app",
-            "X-Title": "Cozy D-714 guest ID review"
-          },
+          headers,
           body: JSON.stringify(body),
           signal: AbortSignal.timeout(30000)
         });
         const raw = await response.text();
         const payload = parseJson(raw);
         if (!response.ok) {
-          const detail = providerErrorForLog(payload, raw, apiKey);
+          const detail = providerErrorForLog(payload, raw, secretToRedact);
           this.logger.error(
             detail
-              ? `OpenRouter request failed (${response.status}): ${detail}`
-              : `OpenRouter request failed (${response.status})`
+              ? `Gemini request failed (${response.status}): ${detail}`
+              : `Gemini request failed (${response.status})`
           );
-          throw new Error(`OpenRouter request failed (${response.status})`);
+          throw new Error(`Gemini request failed (${response.status})`);
         }
         return parseModelResult(payload);
       } catch (error) {
-        lastError = error instanceof Error ? error : new Error("OpenRouter request failed");
+        lastError = error instanceof Error ? error : new Error("Gemini request failed");
       }
     }
-    throw lastError ?? new Error("OpenRouter request failed");
+    throw lastError ?? new Error("Gemini request failed");
   }
 
   private async finish(
@@ -685,12 +687,17 @@ function reviewPrompt(enteredName: string) {
 }
 
 function parseModelResult(payload: unknown): ModelResult {
-  const outer = payload as { choices?: Array<{ message?: { content?: unknown } }> } | null;
-  const content = outer?.choices?.[0]?.message?.content;
-  if (typeof content !== "string") throw new Error("OpenRouter returned an invalid structured response");
+  const outer = payload as {
+    candidates?: Array<{ content?: { parts?: Array<{ text?: unknown }> } }>;
+  } | null;
+  const content = outer?.candidates?.[0]?.content?.parts
+    ?.map((part) => (typeof part.text === "string" ? part.text : ""))
+    .join("")
+    .trim();
+  if (!content) throw new Error("Gemini returned an invalid structured response");
   const value = parseJson(content);
   if (!value || typeof value !== "object")
-    throw new Error("OpenRouter returned an invalid structured response");
+    throw new Error("Gemini returned an invalid structured response");
   const record = value as Record<string, unknown>;
   const verdict = record.verdict;
   const confidence = record.confidence;
@@ -701,7 +708,7 @@ function parseModelResult(payload: unknown): ModelResult {
     !isUnitConfidence(confidence) ||
     typeof record.reason !== "string"
   ) {
-    throw new Error("OpenRouter returned an invalid structured response");
+    throw new Error("Gemini returned an invalid structured response");
   }
   return {
     imageReadable: record.image_readable,
@@ -720,7 +727,7 @@ function parseModelDocument(value: unknown): ModelDocument {
     (typeof item.name_as_printed !== "string" && item.name_as_printed !== null) ||
     typeof item.belongs_to_guest !== "boolean"
   ) {
-    throw new Error("OpenRouter returned an invalid structured response");
+    throw new Error("Gemini returned an invalid structured response");
   }
   return {
     appearsPhotoId: item.appears_photo_id,

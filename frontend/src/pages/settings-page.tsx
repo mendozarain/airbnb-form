@@ -138,12 +138,12 @@ export function SettingsPage() {
             }
           />
           <Connection
-            title="OpenRouter AI"
+            title="Google Gemini (Vertex AI)"
             connected={Boolean(status?.aiIdCheck.configured)}
             detail={
               status?.aiIdCheck.configured
                 ? `${status.aiIdCheck.model} is ready for ID checks.`
-                : "OPENROUTER_API_KEY is missing; ID checks will be held for review."
+                : "Vertex AI / Gemini is not configured; ID checks will be held for review."
             }
           />
           <Connection
@@ -160,7 +160,7 @@ export function SettingsPage() {
             connected={Boolean(pricing?.automationAvailable && pricing.automationOn)}
             detail={
               !pricing?.automationAvailable
-                ? "Railway master switch is off."
+                ? "Automatic pricing switch is off."
                 : pricing.automationOn
                   ? "Daily 8:00 AM Manila run is enabled."
                   : "Available but paused in the database."

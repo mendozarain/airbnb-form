@@ -1,4 +1,4 @@
-import { Controller, Get, NotFoundException, Param, Res } from "@nestjs/common";
+import { Controller, Get, Head, NotFoundException, Param, Res } from "@nestjs/common";
 import { AllowAnonymous } from "@thallesp/nestjs-better-auth";
 import type { Response } from "express";
 import { StorageService } from "../storage/storage.service.js";
@@ -11,25 +11,41 @@ export class PassImageController {
     private readonly storage: StorageService
   ) {}
 
+  @Head(":token")
+  @AllowAnonymous()
+  async head(@Param("token") token: string, @Res() response: Response) {
+    const storageKey = this.verifyOrThrow(token);
+    const meta = await this.storage.head(storageKey);
+    if (!meta) throw new NotFoundException("Entrance pass not found");
+
+    this.setImageHeaders(response, meta.size);
+    response.status(200).end();
+  }
+
   @Get(":token")
   @AllowAnonymous()
   async image(@Param("token") token: string, @Res() response: Response) {
-    let storageKey: string;
+    const storageKey = this.verifyOrThrow(token);
+    const bytes = await this.storage.getBytes(storageKey);
+    if (!bytes) throw new NotFoundException("Entrance pass not found");
+
+    this.setImageHeaders(response, bytes.length);
+    response.status(200).send(bytes);
+  }
+
+  private verifyOrThrow(token: string) {
     try {
-      storageKey = this.links.verifyToken(token);
+      return this.links.verifyToken(token);
     } catch {
       throw new NotFoundException("Entrance pass not found");
     }
+  }
 
-    if (!(await this.storage.head(storageKey))) throw new NotFoundException("Entrance pass not found");
-
-    // Lambda responses are capped at 6 MB, so S3 serves the image through a short-lived signed URL.
-    const url = await this.storage.presignGet(storageKey, {
-      filename: "matina-enclaves-entrance-pass.png",
-      contentType: "image/png",
-      expiresInSeconds: 300
-    });
-    response.setHeader("Cache-Control", "private, no-store");
-    response.redirect(302, url);
+  private setImageHeaders(response: Response, contentLength: number) {
+    response.setHeader("Content-Type", "image/png");
+    response.setHeader("Content-Length", String(contentLength));
+    response.setHeader("Content-Disposition", 'inline; filename="matina-enclaves-entrance-pass.png"');
+    response.setHeader("Cache-Control", "private, max-age=86400");
+    response.setHeader("X-Content-Type-Options", "nosniff");
   }
 }

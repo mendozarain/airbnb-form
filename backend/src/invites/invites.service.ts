@@ -297,17 +297,18 @@ export class InvitesService {
   async presignUpload(token: string, request: UploadRequest) {
     const invite = await this.findOpen(token);
     const key = uploadKey(`ids/${invite.id}`, request.filename);
+    const metadata = { originalName: safeFileName(request.filename), deleteAfter: deleteAfterIso() };
     const uploadUrl = await this.storage.presignPut(key, {
       contentType: request.contentType,
       contentLength: request.size,
-      metadata: { originalName: safeFileName(request.filename), deleteAfter: deleteAfterIso() }
+      metadata
     });
     return {
       key,
       filename: request.filename,
       size: request.size,
       uploadUrl,
-      headers: { "Content-Type": request.contentType }
+      headers: this.storage.presignPutHeaders({ contentType: request.contentType, metadata })
     };
   }
 

@@ -276,7 +276,11 @@ export class EmailService {
     to: string,
     template: EmailTemplate,
     imageUrl: string,
-    recipient?: { guests: Array<{ fullName: string }>; purpose?: string }
+    recipient?: {
+      guests?: Array<{ fullName: string }>;
+      purpose?: string;
+      attachment?: { filename: string; contentType: string; bytes: Buffer };
+    }
   ) {
     const personalised = applyGreeting(template, greetingName(recipient?.guests ?? [], recipient?.purpose));
     const html = addEntrancePassImage(personalised.html, imageUrl);
@@ -284,11 +288,18 @@ export class EmailService {
       to,
       subject: personalised.subject,
       html,
-      text: `${htmlToText(html)}\n\nOpen entrance pass full size: ${imageUrl}`
+      text: `${htmlToText(html)}\n\nOpen entrance pass full size: ${imageUrl}`,
+      attachments: recipient?.attachment ? [recipient.attachment] : undefined
     });
   }
 
-  async sendMessage(input: { to: string; subject: string; html: string; text?: string }) {
+  async sendMessage(input: {
+    to: string;
+    subject: string;
+    html: string;
+    text?: string;
+    attachments?: Array<{ filename: string; contentType: string; bytes: Buffer }>;
+  }) {
     const inboxId = requiredEnv("AGENTMAIL_INBOX_ID");
     const replyTo = process.env.EMAIL_REPLY_TO?.trim();
     const body = {
@@ -296,6 +307,15 @@ export class EmailService {
       subject: input.subject.replace(/[\r\n]+/g, " ").trim(),
       html: input.html,
       text: input.text ?? htmlToText(input.html),
+      ...(input.attachments?.length
+        ? {
+            attachments: input.attachments.map((att) => ({
+              filename: att.filename,
+              content_type: att.contentType,
+              content: att.bytes.toString("base64")
+            }))
+          }
+        : {}),
       ...(replyTo ? { reply_to: replyTo } : {})
     };
 

@@ -109,17 +109,18 @@ export class SubmissionsService {
     if (!submission) throw new NotFoundException("Submission not found");
     ensureEditable(submission.status);
     const key = uploadKey(`admin-edits/${id}`, request.filename);
+    const metadata = { originalName: safeFileName(request.filename), deleteAfter: deleteAfterIso() };
     const uploadUrl = await this.storage.presignPut(key, {
       contentType: request.contentType,
       contentLength: request.size,
-      metadata: { originalName: safeFileName(request.filename), deleteAfter: deleteAfterIso() }
+      metadata
     });
     return {
       key,
       filename: request.filename,
       size: request.size,
       uploadUrl,
-      headers: { "Content-Type": request.contentType }
+      headers: this.storage.presignPutHeaders({ contentType: request.contentType, metadata })
     };
   }
 

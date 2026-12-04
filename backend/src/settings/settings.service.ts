@@ -17,9 +17,8 @@ const LEGACY_TENANT_TEMPLATE_KEY = "email_template";
 const AUTO_QUEUE_KEY = "auto_queue";
 const AI_ID_CHECK_KEY = "ai_id_check_enabled";
 const AI_REVIEW_EMAIL_KEY = "ai_review_email";
-// Vertex still publishes zero-data-retention endpoints for this model.
-// google/gemini-2.5-flash-lite no longer has any endpoint that satisfies zdr.
-export const AI_REVIEW_MODEL = "google/gemini-3.1-flash-lite";
+// Google AI Studio (Gemini API) model for guest ID verification.
+export const AI_REVIEW_MODEL = "gemini-3.1-flash-lite";
 export const DEFAULT_AI_REVIEW_EMAIL = "mendozarhainne@gmail.com";
 
 export function emailTemplateKindForPurpose(purpose: Purpose): EmailTemplateKind {
@@ -47,7 +46,7 @@ export class SettingsService {
       autoQueue,
       aiIdCheck: {
         enabled: aiIdCheckEnabled,
-        configured: Boolean(process.env.OPENROUTER_API_KEY?.trim()),
+        configured: Boolean(process.env.GCP_VERTEX_PROJECT?.trim() || process.env.GEMINI_API_KEY?.trim()),
         model: AI_REVIEW_MODEL,
         reviewEmail
       },
@@ -102,7 +101,7 @@ export class SettingsService {
     ]);
     return {
       enabled,
-      configured: Boolean(process.env.OPENROUTER_API_KEY?.trim()),
+      configured: Boolean(process.env.GCP_VERTEX_PROJECT?.trim() || process.env.GEMINI_API_KEY?.trim()),
       model: AI_REVIEW_MODEL,
       reviewEmail
     };

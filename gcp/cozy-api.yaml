@@ -1,0 +1,154 @@
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: cozy-api
+  labels:
+    cloud.googleapis.com/location: asia-southeast1
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "0"
+        autoscaling.knative.dev/maxScale: "5"
+        run.googleapis.com/execution-environment: gen2
+        run.googleapis.com/container-dependencies: '{"app":["alloydb-proxy"]}'
+    spec:
+      serviceAccountName: cozy-runtime@cozy-d714.iam.gserviceaccount.com
+      containerConcurrency: 40
+      timeoutSeconds: 300
+      containers:
+        - name: app
+          image: asia-southeast1-docker.pkg.dev/cozy-d714/cozy/api:latest
+          ports:
+            - name: http1
+              containerPort: 8080
+          resources:
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          env:
+            - name: NODE_ENV
+              value: "production"
+            - name: PUBLIC_APP_URL
+              value: "https://cozy-d714.web.app"
+            - name: BETTER_AUTH_URL
+              value: "https://cozy-d714.web.app"
+            - name: TRUSTED_ORIGINS
+              value: "https://cozy-d714.web.app,https://cozy-d714.firebaseapp.com"
+            - name: GCP_VERTEX_PROJECT
+              value: "cozy-d714"
+            - name: GCP_VERTEX_LOCATION
+              value: "global"
+            - name: GCS_BUCKET
+              value: "cozy-d714-uploads"
+            - name: GCP_TASKS_PROJECT
+              value: "cozy-d714"
+            - name: GCP_TASKS_LOCATION
+              value: "asia-southeast1"
+            - name: GCP_JOBS_QUEUE
+              value: "cozy-jobs"
+            - name: GCP_BROWSER_QUEUE
+              value: "cozy-browser-jobs"
+            - name: GCP_TASKS_INVOKER_SA
+              value: "cozy-invoker@cozy-d714.iam.gserviceaccount.com"
+            - name: AGENTMAIL_INBOX_ID
+              value: "cozy-davao@agentmail.to"
+            - name: EMAIL_REPLY_TO
+              value: "mrhainne@gmail.com"
+            - name: OWNER_NAME
+              value: "Joanne Mendoza"
+            - name: BUILDING_CODE
+              value: "D"
+            - name: UNIT_NUMBER
+              value: "714"
+            - name: MINOR_ID_CUTOFF
+              value: "16"
+            - name: GOOGLE_ACCOUNT_EMAIL
+              value: "mendozarhainne@gmail.com"
+            - name: HOSTEX_PROPERTY_ID
+              value: "12684960"
+            - name: HOSTEX_TIMEZONE
+              value: "Asia/Manila"
+            - name: ENABLE_BACKGROUND_WORKERS
+              value: "false"
+            - name: ENABLE_HOSTEX_INVITE_AUTOMATION
+              value: "true"
+            - name: ENABLE_HOSTEX_PRICING_AUTOMATION
+              value: "false"
+            - name: BROWSER_USE_1PASSWORD_INTEGRATION_ID
+              value: "83275080-9d99-4c9a-ab00-af8b8d4df907"
+            - name: BROWSER_USE_1PASSWORD_ITEM_ID
+              value: "ydhuvwjmyoq2jqoaxby7larogy"
+            - name: BROWSER_USE_1PASSWORD_VAULT_ID
+              value: "3olxywdssr5epy37hpe5xgjqru"
+            - name: BROWSER_USE_PROFILE_ID
+              value: "fa0e0689-1cb2-4273-8d23-9fea1600be3c"
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  key: latest
+                  name: cozy-database-url
+            - name: BETTER_AUTH_SECRET
+              valueFrom:
+                secretKeyRef:
+                  key: latest
+                  name: cozy-better-auth-secret
+            - name: AGENTMAIL_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  key: latest
+                  name: cozy-agentmail-api-key
+            - name: HOSTEX_ACCESS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  key: latest
+                  name: cozy-hostex-access-token
+            - name: HOSTEX_WEBHOOK_BOOTSTRAP_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  key: latest
+                  name: cozy-hostex-webhook-token
+            - name: BROWSER_USE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  key: latest
+                  name: cozy-browser-use-api-key
+            - name: GEMINI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  key: latest
+                  name: cozy-gemini-api-key
+            - name: GOOGLE_FORM_URL
+              valueFrom:
+                secretKeyRef:
+                  key: latest
+                  name: cozy-google-form-url
+            - name: OWNER_CONTACT
+              valueFrom:
+                secretKeyRef:
+                  key: latest
+                  name: cozy-owner-contact
+            - name: JOBS_WORKER_URL
+              value: "https://cozy-api-ic63hp7e5a-as.a.run.app"
+            - name: BROWSER_WORKER_URL
+              value: "https://cozy-browser-worker-ic63hp7e5a-as.a.run.app"
+        - name: alloydb-proxy
+          image: gcr.io/alloydb-connectors/alloydb-auth-proxy:latest
+          args:
+            - "projects/cozy-d714/locations/asia-southeast1/clusters/cozy-d714/instances/primary"
+            - "--public-ip"
+            - "--port=5432"
+            - "--http-address=0.0.0.0"
+            - "--http-port=9801"
+            - "--health-check"
+          resources:
+            limits:
+              cpu: "500m"
+              memory: 256Mi
+          startupProbe:
+            httpGet:
+              path: /startup
+              port: 9801
+            initialDelaySeconds: 2
+            periodSeconds: 2
+            failureThreshold: 15

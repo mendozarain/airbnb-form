@@ -87,7 +87,8 @@ describe("AutomationService", () => {
       },
       $transaction: jest.fn(async (operations: Promise<unknown>[]) => Promise.all(operations))
     };
-    const storage = { head: resolved({ size: 1234, contentType: "image/png" }) };
+    const pngBytes = Buffer.from("png-bytes");
+    const storage = { head: resolved({ size: 1234, contentType: "image/png" }), getBytes: resolved(pngBytes) };
     const email = { sendEntrancePass: resolved({ messageId: "message-1" }) };
     const settings = { getEmailTemplate: resolved(template) };
     const passImages = {
@@ -125,7 +126,7 @@ describe("AutomationService", () => {
       "guest@example.com",
       template,
       "https://dev.example.com/api/entrance-pass/signed-token",
-      { guests: [{ fullName: "Maria Santos" }, { fullName: "Jose Santos" }], purpose: "Viewing" }
+      { guests: [{ fullName: "Maria Santos" }, { fullName: "Jose Santos" }], purpose: "Viewing", attachment: { filename: "matina-enclaves-entrance-pass.png", contentType: "image/png", bytes: pngBytes } }
     );
     expect(settings.getEmailTemplate).toHaveBeenCalledWith("Viewing");
     expect(prisma.submission.update).toHaveBeenCalledWith({
@@ -177,7 +178,7 @@ describe("email and platform confirmation integration", () => {
     const runner = { submit: resolved({ ok: true, screenshotKey: "pass.png" }) };
     const service = new AutomationService(
       prisma as never,
-      { head: resolved({ size: 1 }) } as never,
+      { head: resolved({ size: 1 }), getBytes: resolved(Buffer.from("png")) } as never,
       runner as never,
       { getEmailTemplate: resolved({ subject: "Visit", html: "Visit" }) } as never,
       email as never,
