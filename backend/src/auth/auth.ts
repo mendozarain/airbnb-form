@@ -24,10 +24,22 @@ export const auth = betterAuth({
   },
   advanced: {
     database: { generateId: "uuid" },
-    useSecureCookies: process.env.NODE_ENV === "production",
-    // Behind Amplify and API Gateway the client address only arrives in X-Forwarded-For; without it every
-    // visitor shares one rate-limit bucket per path.
-    ipAddress: { ipAddressHeaders: ["x-forwarded-for"] }
+    // Firebase Hosting strips every cookie except the literal name `__session` (no `__Secure-` prefix),
+    // so disable the `__Secure-` name prefix while keeping the `Secure` attribute in production.
+    useSecureCookies: false,
+    defaultCookieAttributes: {
+      secure: process.env.NODE_ENV === "production",
+      httpOnly: true,
+      sameSite: "lax",
+      path: "/"
+    },
+    cookies: {
+      session_token: {
+        name: "__session"
+      }
+    },
+    // Behind Firebase Hosting and Cloud Run the client address arrives in Fastly-Client-IP / X-Forwarded-For.
+    ipAddress: { ipAddressHeaders: ["fastly-client-ip", "x-forwarded-for"] }
   },
   plugins: [admin({ defaultRole: "user", adminRoles: ["admin"] })]
 });
