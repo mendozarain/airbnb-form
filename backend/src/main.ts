@@ -1,16 +1,14 @@
-import "reflect-metadata";
-import { NestFactory } from "@nestjs/core";
-import { AppModule } from "./app.module.js";
+import { serve } from "@hono/node-server";
+import { createApp } from "./app.js";
+import { loadAppConfig } from "./config/env.js";
+import { createContainer } from "./container.js";
 
-async function bootstrap() {
-  const app = await NestFactory.create(AppModule, { bodyParser: false });
-  app.enableShutdownHooks();
-  const server = app.getHttpAdapter().getInstance() as { set(name: string, value: number): void };
-  server.set("trust proxy", 1);
+loadAppConfig();
 
-  const port = Number(process.env.PORT ?? 3000);
-  await app.listen(port, "0.0.0.0");
-  console.log(`API listening on http://localhost:${port}`);
-}
+const container = createContainer();
+const app = createApp(container);
+const port = Number(process.env.PORT ?? 3001);
 
-void bootstrap();
+serve({ fetch: app.fetch, port }, (info) => {
+  console.log(`[cozy-api] listening on :${info.port}`);
+});

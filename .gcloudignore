@@ -1,0 +1,12 @@
+.git
+.gitignore
+.env
+.env.*
+**/.env
+**/.env.*
+.local
+**/node_modules
+infra/cdk.out
+frontend/dist
+backend/dist
+shared/dist

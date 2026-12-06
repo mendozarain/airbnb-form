@@ -19,3 +19,4 @@ google-storage-state.json
 .claude/
 skills-lock.json
 infra/cdk.out/
+.firebase/

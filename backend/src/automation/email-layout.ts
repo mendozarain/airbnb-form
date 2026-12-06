@@ -32,8 +32,11 @@ export const FONT_MONO = "Menlo,Consolas,'SFMono-Regular',monospace";
  * Icons and illustrations are PNGs (see scripts/generate-email-icons.mjs) in a public-read S3 bucket.
  * Only the email/ prefix is public. Sync with: aws s3 sync frontend/public/email s3://<bucket>/email
  */
-export const EMAIL_ASSET_BASE =
-  "https://cozy-d714-email-assets-460047018105.s3.ap-southeast-2.amazonaws.com/email";
+export function emailAssetBase() {
+  const origin = process.env.PUBLIC_APP_URL?.trim().replace(/\/+$/, "") || "https://cozy-d714.web.app";
+  return `${origin}/email`;
+}
+export const EMAIL_ASSET_BASE = emailAssetBase();
 
 export type EmailIcon =
   | "map-pin"
@@ -58,7 +61,7 @@ export type EmailIcon =
 
 /** A round outline icon. Emails cannot use SVG, so this is a PNG with alt text. */
 export function iconDisc(name: EmailIcon, alt: string, size = 48, onSunken = false) {
-  return `<img src="${EMAIL_ASSET_BASE}/icons/${name}${onSunken ? "-on-sunken" : ""}.png" alt="${alt}" width="${size}" height="${size}" style="display:block;width:${size}px;height:${size}px;border:0;border-radius:50%;" />`;
+  return `<img src="${emailAssetBase()}/icons/${name}${onSunken ? "-on-sunken" : ""}.png" alt="${alt}" width="${size}" height="${size}" style="display:block;width:${size}px;height:${size}px;border:0;border-radius:50%;" />`;
 }
 
 /** Icon on the left, content on the right. */
@@ -68,7 +71,7 @@ export function withIcon(icon: string, size: number, content: string, gap = 14) 
 
 /** The hero line drawing: Building D, the Unit 714 door and a key. */
 export function heroIllustration() {
-  return `<img src="${EMAIL_ASSET_BASE}/hero.png" alt="Illustration of Building D with a key and a location pin" width="536" style="display:block;width:100%;max-width:536px;height:auto;border:0;border-radius:24px;" />`;
+  return `<img src="${emailAssetBase()}/hero.png" alt="Illustration of Building D with a key and a location pin" width="536" style="display:block;width:100%;max-width:536px;height:auto;border:0;border-radius:24px;" />`;
 }
 
 export type PillTone = "pending" | "attention" | "done" | "sent" | "neutral";

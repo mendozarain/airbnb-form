@@ -1,0 +1,35 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// All Firestore reads and writes are performed exclusively on the
+// server by the Cloud Run backend (cozy-api / cozy-browser-worker)
+// using the Firebase Admin SDK, which bypasses client Security Rules.
+// No browser or mobile client connects directly to Firestore.
+//
+// Collections:
+// - bookings/{bookingId}: Hostex reservation records (guest PII, stay dates, status)
+// - invites/{inviteId}: Guest registration invite tokens and booking links
+// - submissions/{submissionId}: Guest registration submissions with embedded guests,
+//     files, aiReview, runs, and entrancePassDeliveries
+// - settings/{key}: App configuration and email templates
+// - hostexBookingAutomations/{id}: Scheduled invite message automation per booking
+// - hostexMessageDeliveries/{id}: Hostex chat message delivery log
+// - webhookEvents/{id}: Hostex webhook deduplication log (TTL on expireAt)
+// - hostexWebhookCredentials/{id}: Hashed webhook secret digest
+// - backgroundJobs/{jobId}: Long-running admin job status records
+// - adminAuditEvents/{eventId}: Admin action audit trail
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Default deny: all data contains guest PII or operational secrets
+    // and is accessed strictly through the authenticated Cloud Run API.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

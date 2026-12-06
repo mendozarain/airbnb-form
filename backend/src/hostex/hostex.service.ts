@@ -1,19 +1,21 @@
-import { ConflictException, Injectable, NotFoundException, Optional } from "@nestjs/common";
-import { Cron, CronExpression } from "@nestjs/schedule";
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import { Timestamp } from "firebase-admin/firestore";
 import { nanoid } from "nanoid";
 import { clampExpectedGuestCount } from "@cozy-d-714/shared";
-import {
-  HostexDeliveryKind,
-  HostexDeliveryStatus,
-  HostexWebhookStatus,
-  InviteStatus
-} from "../generated/prisma/enums.js";
-import { JobDispatcher } from "../jobs/job.dispatcher.js";
-import { PrismaService } from "../prisma/prisma.service.js";
+import { conflict, notFound } from "../common/errors.js";
+import { type FirestoreDb, isAlreadyExistsError } from "../db/firestore.js";
+import type {
+  BookingDoc,
+  HostexBookingAutomationDoc,
+  HostexDeliveryStatusValue,
+  HostexMessageDeliveryDoc,
+  HostexWebhookEventDoc,
+  InviteDoc
+} from "../db/types.js";
+import type { JobDispatcher } from "../jobs/job.dispatcher.js";
 import {
   HostexApiError,
-  HostexClient,
+  type HostexClient,
   HostexUncertainSendError,
   type HostexReservation
 } from "./hostex.client.js";
@@ -23,33 +25,43 @@ const DELIVERY_MESSAGE = (firstName: string, guestUrl: string) =>
   `Hi ${firstName}, please complete the guest registration form for your upcoming stay at Cozy Davao D-714 before arrival: ${guestUrl}\n\n` +
   "Please enter the full name of every guest staying, and upload a photo of your own valid ID. Thank you!";
 
-const AUTOMATIC_SENDABLE: HostexDeliveryStatus[] = [
-  HostexDeliveryStatus.SCHEDULED,
-  HostexDeliveryStatus.RETRY_WAIT
-];
+const AUTOMATIC_SENDABLE: HostexDeliveryStatusValue[] = ["scheduled", "retry_wait"];
+
+const ACTIONABLE_WEBHOOK_EVENTS = new Set([
+  "reservation_created",
+  "reservation_updated",
+  "reservation_cancelled",
+  "message_created"
+]);
+
+const WEBHOOK_BATCH_SIZE = 10;
+
 type HostexWebhookPayload = {
   event?: unknown;
+  event_type?: unknown;
+  event_id?: unknown;
   reservation_code?: unknown;
   stay_code?: unknown;
   property_id?: unknown;
+  listing_id?: unknown;
   conversation_id?: unknown;
   message_id?: unknown;
   timestamp?: unknown;
+  data?: unknown;
   [key: string]: unknown;
 };
 
 type WebhookAuthentication = "verified" | "invalid" | "unconfigured";
 
-@Injectable()
 export class HostexService {
   private processingWebhooks = false;
   private syncingReservations = false;
   private processingDeliveries = false;
 
   constructor(
-    private readonly prisma: PrismaService,
+    private readonly db: FirestoreDb,
     private readonly client: HostexClient,
-    @Optional() private readonly jobs?: JobDispatcher
+    private readonly jobs?: JobDispatcher
   ) {}
 
   async authenticateWebhook(
@@ -61,7 +73,8 @@ export class HostexService {
     const configuredSecret = process.env.HOSTEX_WEBHOOK_SECRET?.trim();
     if (configuredSecret) return secureEqual(providedSecret, configuredSecret) ? "verified" : "invalid";
 
-    const credential = await this.prisma.hostexWebhookCredential.findUnique({ where: { id: "primary" } });
+    const ref = this.db.hostexWebhookCredentials.doc("primary");
+    const credential = (await ref.get()).data();
     const providedDigest = hashToken(providedSecret);
     if (credential) {
       return secureEqual(providedDigest, credential.secretDigest) ? "verified" : "invalid";
@@ -72,13 +85,15 @@ export class HostexService {
     if (!secureEqual(providedBootstrapToken, bootstrapToken)) return "invalid";
 
     try {
-      await this.prisma.hostexWebhookCredential.create({
-        data: { id: "primary", secretDigest: providedDigest }
+      await ref.create({
+        id: "primary",
+        secretDigest: providedDigest,
+        capturedAt: new Date().toISOString()
       });
       return "verified";
     } catch (error) {
-      if (!isUniqueConstraint(error)) throw error;
-      const raced = await this.prisma.hostexWebhookCredential.findUnique({ where: { id: "primary" } });
+      if (!isAlreadyExistsError(error)) throw error;
+      const raced = (await ref.get()).data();
       return raced && secureEqual(providedDigest, raced.secretDigest) ? "verified" : "invalid";
     }
   }
@@ -87,135 +102,164 @@ export class HostexService {
     const configuredSecret = Boolean(process.env.HOSTEX_WEBHOOK_SECRET?.trim());
     const credential = configuredSecret
       ? null
-      : await this.prisma.hostexWebhookCredential.findUnique({
-          where: { id: "primary" },
-          select: { capturedAt: true }
-        });
+      : (await this.db.hostexWebhookCredentials.doc("primary").get()).data() ?? null;
     return {
       webhookVerified: configuredSecret || Boolean(credential),
-      webhookVerifiedAt: credential?.capturedAt.toISOString() ?? null,
+      webhookVerifiedAt: credential?.capturedAt ?? null,
       automationEnabled: this.automationEnabled()
     };
   }
 
   async enqueueWebhook(payload: HostexWebhookPayload) {
-    const event = stringValue(payload.event);
-    if (
-      !event ||
-      ![
-        "reservation_created",
-        "reservation_updated",
-        "message_created",
-        "property_availability_updated",
-        "listing_calendar_updated"
-      ].includes(event)
-    ) {
+    const data = recordValue(payload.data);
+    const event = stringValue(payload.event) ?? stringValue(payload.event_type);
+    if (!event) {
       return { ok: true, ignored: true };
     }
 
-    const timestamp = parseTimestamp(payload.timestamp);
+    const timestamp = parseTimestamp(payload.timestamp ?? data?.timestamp);
+    const eventId = stringValue(payload.event_id) ?? stringValue(data?.event_id);
+    const sanitizedPayload = sanitizeRecord(payload);
     const values = {
       event,
-      reservationCode: stringValue(payload.reservation_code),
-      stayCode: stringValue(payload.stay_code),
-      propertyId: numberValue(payload.property_id),
-      conversationId: stringValue(payload.conversation_id),
-      messageId: stringValue(payload.message_id),
-      eventTimestamp: timestamp
+      eventId,
+      reservationCode: stringValue(payload.reservation_code) ?? stringValue(data?.reservation_code),
+      stayCode: stringValue(payload.stay_code) ?? stringValue(data?.stay_code),
+      propertyId: numberValue(payload.property_id) ?? numberValue(data?.property_id),
+      listingId: stringValue(payload.listing_id) ?? stringValue(data?.listing_id),
+      conversationId: stringValue(payload.conversation_id) ?? stringValue(data?.conversation_id),
+      messageId: stringValue(payload.message_id) ?? stringValue(data?.message_id),
+      eventTimestamp: timestamp.toISOString(),
+      payload: sanitizedPayload
     };
-    const dedupeKey = createHash("sha256")
-      .update(JSON.stringify({ ...values, eventTimestamp: timestamp.toISOString() }))
-      .digest("hex");
+    const dedupeInput = eventId
+      ? { event, eventId }
+      : {
+          event: values.event,
+          reservationCode: values.reservationCode,
+          stayCode: values.stayCode,
+          propertyId: values.propertyId,
+          listingId: values.listingId,
+          conversationId: values.conversationId,
+          messageId: values.messageId,
+          eventTimestamp: values.eventTimestamp,
+          payload: sanitizedPayload
+        };
+    const dedupeKey = createHash("sha256").update(canonicalJson(dedupeInput)).digest("hex");
+    const now = new Date();
+    const isActionable = ACTIONABLE_WEBHOOK_EVENTS.has(event) || event.startsWith("reservation_");
+
+    const doc: HostexWebhookEventDoc = {
+      id: dedupeKey,
+      dedupeKey,
+      ...values,
+      status: isActionable ? "pending" : "processed",
+      attempts: isActionable ? 0 : 1,
+      nextAttemptAt: null,
+      lastError: null,
+      createdAt: now.toISOString(),
+      processedAt: isActionable ? null : now.toISOString(),
+      expireAt: Timestamp.fromDate(new Date(now.getTime() + 30 * 86_400_000))
+    };
 
     try {
-      await this.prisma.hostexWebhookEvent.create({ data: { dedupeKey, ...values } });
-      await this.jobs?.enqueue("hostex.webhooks");
-      return { ok: true, queued: true };
+      await this.db.webhookEvents.doc(dedupeKey).create(doc);
+      if (isActionable) {
+        await this.jobs?.enqueue("hostex.webhooks");
+        return { ok: true, queued: true };
+      }
+      return { ok: true, recorded: true };
     } catch (error) {
-      if (isUniqueConstraint(error)) return { ok: true, duplicate: true };
+      if (isAlreadyExistsError(error)) return { ok: true, duplicate: true };
       throw error;
     }
   }
 
-  @Cron(CronExpression.EVERY_MINUTE)
   async processWebhookEvents() {
     if (this.processingWebhooks) return;
     this.processingWebhooks = true;
     try {
-      await this.prisma.hostexWebhookEvent.updateMany({
-        where: {
-          status: HostexWebhookStatus.PROCESSING,
-          createdAt: { lt: new Date(Date.now() - 10 * 60_000) },
-          attempts: { lt: 5 }
-        },
-        data: {
-          status: HostexWebhookStatus.FAILED,
-          nextAttemptAt: new Date(),
-          lastError: "Recovered a webhook event interrupted during processing"
+      const staleCutoff = new Date(Date.now() - 10 * 60_000).toISOString();
+      const staleSnap = await this.db.webhookEvents.where("status", "==", "processing").get();
+      for (const doc of staleSnap.docs) {
+        const data = doc.data();
+        if (data.createdAt < staleCutoff && data.attempts < 5) {
+          await doc.ref.update({
+            status: "failed",
+            nextAttemptAt: new Date().toISOString(),
+            lastError: "Recovered a webhook event interrupted during processing"
+          });
         }
-      });
-      for (let index = 0; index < 10; index += 1) {
+      }
+
+      let processedCount = 0;
+      for (let index = 0; index < WEBHOOK_BATCH_SIZE; index += 1) {
         const event = await this.claimWebhookEvent();
         if (!event) break;
+        processedCount += 1;
         try {
-          if (["property_availability_updated", "listing_calendar_updated"].includes(event.event)) {
-            await this.prisma.hostexCalendarDay.deleteMany();
-          } else if (event.event === "message_created" && event.conversationId) {
+          if (event.event === "message_created" && event.conversationId) {
             await this.reconcileConversation(event.conversationId);
           } else if (event.reservationCode && event.stayCode) {
             const reservation = await this.client.getReservation(event.reservationCode, event.stayCode);
             if (reservation) await this.syncReservation(reservation, this.automationEnabled());
             else await this.cancelDelivery(event.stayCode, "Reservation is no longer available in Hostex");
-          }
-          await this.prisma.hostexWebhookEvent.update({
-            where: { id: event.id },
-            data: {
-              status: HostexWebhookStatus.PROCESSED,
-              processedAt: new Date(),
-              nextAttemptAt: null,
-              lastError: null
+          } else if (event.reservationCode) {
+            const reservations = await this.client.getReservationsByCode(event.reservationCode);
+            if (reservations.length > 0) {
+              for (const reservation of reservations) {
+                await this.syncReservation(reservation, this.automationEnabled());
+              }
+            } else {
+              const existingSnap = await this.db.bookings
+                .where("reservationCode", "==", event.reservationCode)
+                .get();
+              for (const doc of existingSnap.docs) {
+                await this.cancelDelivery(doc.data().stayCode, "Reservation is no longer available in Hostex");
+              }
             }
+          }
+          await this.db.webhookEvents.doc(event.id).update({
+            status: "processed",
+            processedAt: new Date().toISOString(),
+            nextAttemptAt: null,
+            lastError: null
           });
         } catch (error) {
           const retryAt = new Date(Date.now() + Math.min(event.attempts, 5) * 60_000);
-          await this.prisma.hostexWebhookEvent.update({
-            where: { id: event.id },
-            data: {
-              status: HostexWebhookStatus.FAILED,
-              nextAttemptAt: retryAt,
-              lastError: safeError(error)
-            }
+          await this.db.webhookEvents.doc(event.id).update({
+            status: "failed",
+            nextAttemptAt: retryAt.toISOString(),
+            lastError: safeError(error)
           });
           if (event.attempts < 5) await this.jobs?.wakeAt("hostex.webhooks", retryAt);
         }
+      }
+      if (processedCount === WEBHOOK_BATCH_SIZE) {
+        const remaining = await this.db.webhookEvents.where("status", "==", "pending").limit(1).get();
+        if (!remaining.empty) await this.jobs?.enqueue("hostex.webhooks");
       }
     } finally {
       this.processingWebhooks = false;
     }
   }
 
-  @Cron("*/15 7-23 * * *", { timeZone: process.env.HOSTEX_TIMEZONE ?? "Asia/Manila" })
   async scheduledReservationSync() {
-    if (!this.automationEnabled()) return;
-    await this.syncUpcoming(true);
+    await this.syncUpcoming(this.automationEnabled());
   }
 
-  @Cron(CronExpression.EVERY_MINUTE)
   async processDeliveryQueue() {
     if (this.processingDeliveries || !this.automationEnabled()) return;
     this.processingDeliveries = true;
     try {
       await this.recoverStaleSending();
-      const retries = await this.prisma.hostexBookingAutomation.findMany({
-        where: {
-          status: HostexDeliveryStatus.RETRY_WAIT,
-          attempts: { lt: 5 },
-          OR: [{ nextAttemptAt: null }, { nextAttemptAt: { lte: new Date() } }]
-        },
-        orderBy: { nextAttemptAt: "asc" },
-        take: 10,
-        select: { id: true }
-      });
+      const nowIso = new Date().toISOString();
+      const snap = await this.db.hostexBookingAutomations.where("status", "==", "retry_wait").get();
+      const retries = snap.docs
+        .map((doc) => doc.data())
+        .filter((d) => d.attempts < 5 && (!d.nextAttemptAt || d.nextAttemptAt <= nowIso))
+        .sort((a, b) => (a.nextAttemptAt ?? "").localeCompare(b.nextAttemptAt ?? ""))
+        .slice(0, 10);
       for (const delivery of retries) await this.sendDelivery(delivery.id, false, false);
     } finally {
       this.processingDeliveries = false;
@@ -230,20 +274,17 @@ export class HostexService {
       const start = addDaysToDateOnly(today, -730);
       const end = addDaysToDateOnly(today, 365);
       let found = 0;
-      for (const status of ["accepted", "cancelled"]) {
-        let cursor = start;
-        while (cursor <= end) {
-          const chunkEnd = minDate(addDaysToDateOnly(cursor, 179), end);
-          const reservations = await this.client.listReservations({
-            propertyId: this.propertyId(),
-            status,
-            startCheckIn: cursor,
-            endCheckIn: chunkEnd
-          });
-          found += reservations.length;
-          for (const reservation of reservations) await this.syncReservation(reservation, false);
-          cursor = addDaysToDateOnly(chunkEnd, 1);
-        }
+      let cursor = start;
+      while (cursor <= end) {
+        const chunkEnd = minDate(addDaysToDateOnly(cursor, 179), end);
+        const reservations = await this.client.listReservations({
+          propertyId: this.propertyId(),
+          startCheckIn: cursor,
+          endCheckIn: chunkEnd
+        });
+        found += reservations.length;
+        for (const reservation of reservations) await this.syncReservation(reservation, false);
+        cursor = addDaysToDateOnly(chunkEnd, 1);
       }
       return { ok: true, found, sent: 0 };
     } finally {
@@ -252,20 +293,22 @@ export class HostexService {
   }
 
   async sendNow(inviteId: string, allowUnknownDuplicate = false) {
-    const delivery = await this.prisma.hostexBookingAutomation.findUnique({ where: { inviteId } });
-    if (!delivery) throw new NotFoundException("Hostex invite delivery not found");
-    if (delivery.status === HostexDeliveryStatus.UNKNOWN && !allowUnknownDuplicate) {
-      throw new ConflictException("Delivery outcome is unknown; confirm duplicate risk before retrying");
+    const snap = await this.db.hostexBookingAutomations.where("inviteId", "==", inviteId).limit(1).get();
+    const delivery = snap.docs[0]?.data();
+    if (!delivery) throw notFound("Hostex invite delivery not found");
+    if (delivery.status === "unknown" && !allowUnknownDuplicate) {
+      throw conflict("Delivery outcome is unknown; confirm duplicate risk before retrying");
     }
     return this.sendDelivery(delivery.id, true, allowUnknownDuplicate);
   }
 
   async reconcileInvite(inviteId: string) {
-    const delivery = await this.prisma.hostexBookingAutomation.findUnique({ where: { inviteId } });
-    if (!delivery) throw new NotFoundException("Hostex invite delivery not found");
+    const snap = await this.db.hostexBookingAutomations.where("inviteId", "==", inviteId).limit(1).get();
+    const delivery = snap.docs[0]?.data();
+    if (!delivery) throw notFound("Hostex invite delivery not found");
     const confirmed = await this.reconcileDelivery(delivery.id, false);
-    const current = await this.prisma.hostexBookingAutomation.findUnique({ where: { id: delivery.id } });
-    return { ok: true, confirmed, status: current?.status.toLowerCase() };
+    const current = (await this.db.hostexBookingAutomations.doc(delivery.id).get()).data();
+    return { ok: true, confirmed, status: current?.status };
   }
 
   private async syncUpcoming(sendDue: boolean) {
@@ -276,14 +319,13 @@ export class HostexService {
       const today = localDate(new Date(), timeZone);
       const reservations = await this.client.listReservations({
         propertyId: this.propertyId(),
-        status: "accepted",
         startCheckIn: today,
         endCheckIn: addDaysToDateOnly(today, 1)
       });
       let sent = 0;
       for (const reservation of reservations) {
         const result = await this.syncReservation(reservation, sendDue);
-        if (result?.status === HostexDeliveryStatus.SENT) sent += 1;
+        if (result?.status === "sent") sent += 1;
       }
       return { ok: true, found: reservations.length, sent };
     } finally {
@@ -293,429 +335,446 @@ export class HostexService {
 
   private async syncReservation(reservation: HostexReservation, sendDue: boolean) {
     if (reservation.property_id !== this.propertyId()) return null;
+    const booking = await this.upsertBooking(reservation);
     if (reservation.status !== "accepted") {
-      await this.cancelDelivery(reservation.stay_code, `Reservation status is ${reservation.status}`);
+      await this.cancelDelivery(reservation.stay_code, `Reservation status is ${reservation.status}`, {
+        status: reservation.status,
+        cancelledAt: optionalIso(reservation.cancelled_at)
+      });
       return null;
     }
 
-    const delivery = await this.upsertAcceptedReservation(reservation);
+    const delivery = await this.upsertAcceptedReservation(reservation, booking);
     if (!sendDue || !isDeliveryDue(delivery.invite.checkIn, delivery.dueAt, this.timeZone())) {
       return delivery;
     }
     return this.sendDelivery(delivery.id, false, false);
   }
 
-  private async upsertAcceptedReservation(reservation: HostexReservation) {
-    const dueAt = deliveryDueAt(reservation.check_in_date, this.timeZone());
-    const expiresAt = new Date(dueAt.getTime() + 7 * 86_400_000);
-    const checkIn = dateOnlyValue(reservation.check_in_date);
-    const checkOut = dateOnlyValue(reservation.check_out_date);
-    const booking = await this.prisma.booking.upsert({
-      where: { stayCode: reservation.stay_code },
-      create: bookingValues(reservation, checkIn, checkOut),
-      update: bookingValues(reservation, checkIn, checkOut)
-    });
-    const existing = await this.prisma.hostexBookingAutomation.findUnique({
-      where: { bookingId: booking.id },
-      include: { invite: true }
-    });
+  private async upsertBooking(reservation: HostexReservation) {
+    const checkIn = reservation.check_in_date.slice(0, 10);
+    const checkOut = reservation.check_out_date.slice(0, 10);
+    const now = new Date().toISOString();
 
-    if (existing) {
-      const recoverCancelled = existing.status === HostexDeliveryStatus.CANCELLED;
+    const bookingSnap = await this.db.bookings.where("stayCode", "==", reservation.stay_code).limit(1).get();
+    if (!bookingSnap.empty) {
+      const existingBooking = bookingSnap.docs[0].data();
+      const booking: BookingDoc = {
+        ...existingBooking,
+        ...bookingValues(reservation, checkIn, checkOut, now),
+        updatedAt: now
+      };
+      await bookingSnap.docs[0].ref.set(booking);
+      return booking;
+    }
+
+    const id = randomUUID();
+    const booking: BookingDoc = {
+      id,
+      ...bookingValues(reservation, checkIn, checkOut, now),
+      createdAt: now,
+      updatedAt: now
+    };
+    await this.db.bookings.doc(id).set(booking);
+    return booking;
+  }
+
+  private async upsertAcceptedReservation(reservation: HostexReservation, existingOrNewBooking?: BookingDoc) {
+    const dueAt = deliveryDueAt(reservation.check_in_date, this.timeZone()).toISOString();
+    const expiresAt = new Date(Date.parse(dueAt) + 7 * 86_400_000).toISOString();
+    const checkIn = reservation.check_in_date.slice(0, 10);
+    const checkOut = reservation.check_out_date.slice(0, 10);
+    const now = new Date().toISOString();
+    const booking = existingOrNewBooking ?? (await this.upsertBooking(reservation));
+
+    const autoRef = this.db.hostexBookingAutomations.doc(booking.id);
+    const existingAuto = (await autoRef.get()).data();
+    if (existingAuto) {
+      const recoverCancelled = existingAuto.status === "cancelled";
       const recoverMissingConversation =
-        existing.status === HostexDeliveryStatus.BLOCKED &&
-        existing.lastError === "Hostex reservation has no conversation" &&
+        existingAuto.status === "blocked" &&
+        existingAuto.lastError === "Hostex reservation has no conversation" &&
         Boolean(reservation.conversation_id);
-      const status =
+      const status: HostexDeliveryStatusValue =
         recoverCancelled || recoverMissingConversation
           ? reservation.conversation_id
-            ? HostexDeliveryStatus.SCHEDULED
-            : HostexDeliveryStatus.BLOCKED
-          : existing.status;
-      const [updated] = await this.prisma.$transaction([
-        this.prisma.hostexBookingAutomation.update({
-          where: { id: existing.id },
-          data: {
-            reservationCode: reservation.reservation_code,
-            propertyId: reservation.property_id,
-            channelType: reservation.channel_type,
-            conversationId: reservation.conversation_id ?? null,
-            dueAt,
-            status,
-            nextAttemptAt: recoverCancelled || recoverMissingConversation ? null : existing.nextAttemptAt,
-            lastError:
-              recoverCancelled || recoverMissingConversation
-                ? reservation.conversation_id
-                  ? null
-                  : "Hostex reservation has no conversation"
-                : existing.lastError
-          },
-          include: { invite: true }
-        }),
-        this.prisma.invite.updateMany({
-          where: { id: existing.inviteId, status: InviteStatus.OPEN },
-          data: { checkIn, checkOut, expiresAt }
-        })
-      ]);
-      return { ...updated, invite: { ...updated.invite, checkIn, checkOut, expiresAt } };
+            ? "scheduled"
+            : "blocked"
+          : existingAuto.status;
+
+      const updatedAuto: HostexBookingAutomationDoc = {
+        ...existingAuto,
+        reservationCode: reservation.reservation_code,
+        propertyId: reservation.property_id,
+        channelType: reservation.channel_type,
+        conversationId: reservation.conversation_id ?? null,
+        dueAt,
+        status,
+        nextAttemptAt: recoverCancelled || recoverMissingConversation ? null : existingAuto.nextAttemptAt,
+        lastError:
+          recoverCancelled || recoverMissingConversation
+            ? reservation.conversation_id
+              ? null
+              : "Hostex reservation has no conversation"
+            : existingAuto.lastError,
+        updatedAt: now
+      };
+
+      const inviteRef = this.db.invites.doc(existingAuto.inviteId);
+      const existingInvite = (await inviteRef.get()).data()!;
+      const batch = this.db.firestore.batch();
+      batch.set(autoRef, updatedAuto);
+      if (existingInvite.status === "open") {
+        batch.update(inviteRef, { checkIn, checkOut, expiresAt });
+      }
+      await batch.commit();
+      return { ...updatedAuto, invite: { ...existingInvite, checkIn, checkOut, expiresAt } };
     }
 
     const token = nanoid(32);
-    try {
-      const invite = await this.prisma.invite.create({
-        data: {
-          tokenHash: hashToken(token),
-          publicToken: token,
-          checkIn,
-          checkOut,
-          purpose: "Tenant",
-          expectedGuestCount: clampExpectedGuestCount(booking.numberOfGuests),
-          expiresAt,
-          bookingId: booking.id,
-          hostexAutomation: {
-            create: {
-              bookingId: booking.id,
-              reservationCode: reservation.reservation_code,
-              stayCode: reservation.stay_code,
-              propertyId: reservation.property_id,
-              channelType: reservation.channel_type,
-              conversationId: reservation.conversation_id ?? null,
-              dueAt,
-              status: reservation.conversation_id
-                ? HostexDeliveryStatus.SCHEDULED
-                : HostexDeliveryStatus.BLOCKED,
-              lastError: reservation.conversation_id ? null : "Hostex reservation has no conversation"
-            }
-          }
-        },
-        include: { hostexAutomation: true }
-      });
-      return { ...invite.hostexAutomation!, invite };
-    } catch (error) {
-      if (!isUniqueConstraint(error)) throw error;
-      const raced = await this.prisma.hostexBookingAutomation.findUnique({
-        where: { bookingId: booking.id },
-        include: { invite: true }
-      });
-      if (!raced) throw error;
-      return raced;
-    }
+    const inviteId = randomUUID();
+    const invite: InviteDoc = {
+      id: inviteId,
+      tokenHash: hashToken(token),
+      publicToken: token,
+      checkIn,
+      checkOut,
+      purpose: "Tenant",
+      status: "open",
+      expectedGuestCount: clampExpectedGuestCount(booking.numberOfGuests),
+      expiresAt,
+      submittedAt: null,
+      revokedAt: null,
+      revokedReason: null,
+      bookingId: booking.id,
+      parentInviteId: null,
+      createdAt: now
+    };
+    const automation: HostexBookingAutomationDoc = {
+      id: booking.id,
+      inviteId,
+      bookingId: booking.id,
+      reservationCode: reservation.reservation_code,
+      stayCode: reservation.stay_code,
+      propertyId: reservation.property_id,
+      channelType: reservation.channel_type,
+      conversationId: reservation.conversation_id ?? null,
+      dueAt,
+      status: reservation.conversation_id ? "scheduled" : "blocked",
+      attempts: 0,
+      nextAttemptAt: null,
+      lastAttemptAt: null,
+      sentAt: null,
+      confirmedAt: null,
+      requestId: null,
+      lastError: reservation.conversation_id ? null : "Hostex reservation has no conversation",
+      createdAt: now,
+      updatedAt: now
+    };
+
+    const created = await this.db.firestore.runTransaction(async (tx) => {
+      const raced = (await tx.get(autoRef)).data();
+      if (raced) {
+        const racedInvite = (await tx.get(this.db.invites.doc(raced.inviteId))).data()!;
+        return { ...raced, invite: racedInvite };
+      }
+      tx.set(this.db.invites.doc(inviteId), invite);
+      tx.set(autoRef, automation);
+      return { ...automation, invite };
+    });
+    return created;
   }
 
   private async sendDelivery(id: string, force: boolean, allowUnknownDuplicate: boolean) {
-    let delivery = await this.prisma.hostexBookingAutomation.findUnique({
-      where: { id },
-      include: { invite: true }
-    });
-    if (!delivery) throw new NotFoundException("Hostex invite delivery not found");
-    if (isSentStatus(delivery.status)) {
-      return delivery;
-    }
+    const autoRef = this.db.hostexBookingAutomations.doc(id);
+    let delivery = (await autoRef.get()).data();
+    if (!delivery) throw notFound("Hostex invite delivery not found");
+    if (delivery.status === "sent" || delivery.status === "confirmed") return delivery;
 
     const reservation = await this.client.getReservation(delivery.reservationCode, delivery.stayCode);
     if (!reservation || reservation.status !== "accepted") {
       await this.cancelDelivery(delivery.stayCode, "Reservation is not accepted in Hostex");
-      return this.prisma.hostexBookingAutomation.findUnique({ where: { id } });
+      return (await autoRef.get()).data() ?? null;
     }
     await this.upsertAcceptedReservation(reservation);
-    delivery = await this.prisma.hostexBookingAutomation.findUnique({
-      where: { id },
-      include: { invite: true }
-    });
-    if (!delivery) throw new NotFoundException("Hostex invite delivery not found");
+    delivery = (await autoRef.get()).data();
+    if (!delivery) throw notFound("Hostex invite delivery not found");
 
-    if (delivery.invite.status === InviteStatus.SUBMITTED) {
-      return this.prisma.hostexBookingAutomation.update({
-        where: { id },
-        data: { status: HostexDeliveryStatus.SKIPPED_SUBMITTED, lastError: null }
-      });
+    const invite = (await this.db.invites.doc(delivery.inviteId).get()).data();
+    if (!invite) throw notFound("Hostex invite not found");
+
+    if (invite.status === "submitted") {
+      const now = new Date().toISOString();
+      await autoRef.update({ status: "skipped_submitted", lastError: null, updatedAt: now });
+      return { ...delivery, status: "skipped_submitted" as const, lastError: null, updatedAt: now };
     }
-    if (!force && !isDeliveryDue(delivery.invite.checkIn, delivery.dueAt, this.timeZone())) return delivery;
+    if (!force && !isDeliveryDue(invite.checkIn, delivery.dueAt, this.timeZone())) return delivery;
     if (!delivery.conversationId) {
-      return this.prisma.hostexBookingAutomation.update({
-        where: { id },
-        data: { status: HostexDeliveryStatus.BLOCKED, lastError: "Hostex reservation has no conversation" }
+      const now = new Date().toISOString();
+      await autoRef.update({
+        status: "blocked",
+        lastError: "Hostex reservation has no conversation",
+        updatedAt: now
       });
+      return { ...delivery, status: "blocked" as const, lastError: "Hostex reservation has no conversation" };
     }
 
-    const allowed = [...AUTOMATIC_SENDABLE];
-    if (force) allowed.push(HostexDeliveryStatus.BLOCKED);
-    if (allowUnknownDuplicate) allowed.push(HostexDeliveryStatus.UNKNOWN);
-    const attemptStartedAt = new Date();
-    const attempt = await this.prisma.$transaction(async (transaction) => {
-      const claimed = await transaction.hostexBookingAutomation.updateMany({
-        where: {
-          id,
-          status: { in: allowed },
-          ...(force ? {} : { attempts: { lt: 5 } })
-        },
-        data: {
-          status: HostexDeliveryStatus.SENDING,
-          attempts: { increment: 1 },
-          lastAttemptAt: attemptStartedAt,
-          nextAttemptAt: null,
-          lastError: null
-        }
+    const allowed = new Set<HostexDeliveryStatusValue>(AUTOMATIC_SENDABLE);
+    if (force) allowed.add("blocked");
+    if (allowUnknownDuplicate) allowed.add("unknown");
+
+    const attemptId = randomUUID();
+    const attemptStartedAt = new Date().toISOString();
+    const claimed = await this.db.firestore.runTransaction(async (tx) => {
+      const current = (await tx.get(autoRef)).data();
+      if (!current || !allowed.has(current.status) || (!force && current.attempts >= 5)) return null;
+      const nextAttempts = current.attempts + 1;
+      tx.update(autoRef, {
+        status: "sending",
+        attempts: nextAttempts,
+        lastAttemptAt: attemptStartedAt,
+        nextAttemptAt: null,
+        lastError: null,
+        updatedAt: attemptStartedAt
       });
-      if (!claimed.count) return null;
-      return transaction.hostexMessageDelivery.create({
-        data: {
-          inviteId: delivery.inviteId,
-          bookingId: delivery.bookingId,
-          kind: HostexDeliveryKind.AUTOMATED,
-          conversationId: delivery.conversationId,
-          status: HostexDeliveryStatus.SENDING,
-          attempts: 1,
-          lastAttemptAt: attemptStartedAt
-        }
-      });
+      const attemptDoc: HostexMessageDeliveryDoc = {
+        id: attemptId,
+        inviteId: current.inviteId,
+        bookingId: current.bookingId,
+        kind: "automated",
+        conversationId: current.conversationId,
+        status: "sending",
+        attempts: 1,
+        nextAttemptAt: null,
+        lastAttemptAt: attemptStartedAt,
+        sentAt: null,
+        confirmedAt: null,
+        requestId: null,
+        lastError: null,
+        createdAt: attemptStartedAt,
+        updatedAt: attemptStartedAt
+      };
+      tx.set(this.db.hostexMessageDeliveries.doc(attemptId), attemptDoc);
+      return { ...current, attempts: nextAttempts };
     });
-    if (!attempt) {
-      return this.prisma.hostexBookingAutomation.findUnique({ where: { id } });
-    }
 
-    const guestUrl = this.guestUrl(delivery.invite.publicToken);
+    if (!claimed) return (await autoRef.get()).data() ?? null;
+
+    const guestUrl = this.guestUrl(invite.publicToken);
     const firstName = firstNameFor(reservation.guest_name);
+    const attemptRef = this.db.hostexMessageDeliveries.doc(attemptId);
     try {
       const result = await this.client.sendMessage(
         delivery.conversationId,
         DELIVERY_MESSAGE(firstName, guestUrl)
       );
-      const sentAt = new Date();
-      const [updated] = await this.prisma.$transaction([
-        this.prisma.hostexBookingAutomation.update({
-          where: { id },
-          data: {
-            status: HostexDeliveryStatus.SENT,
-            sentAt,
-            requestId: result.requestId,
-            lastError: null
-          }
-        }),
-        this.prisma.hostexMessageDelivery.update({
-          where: { id: attempt.id },
-          data: {
-            status: HostexDeliveryStatus.SENT,
-            sentAt,
-            requestId: result.requestId,
-            lastError: null
-          }
-        })
-      ]);
-      return updated;
+      const sentAt = new Date().toISOString();
+      const batch = this.db.firestore.batch();
+      batch.update(autoRef, {
+        status: "sent",
+        sentAt,
+        requestId: result.requestId,
+        lastError: null,
+        updatedAt: sentAt
+      });
+      batch.update(attemptRef, {
+        status: "sent",
+        sentAt,
+        requestId: result.requestId,
+        lastError: null,
+        updatedAt: sentAt
+      });
+      await batch.commit();
+      return (await autoRef.get()).data() ?? null;
     } catch (error) {
+      const now = new Date().toISOString();
       if (error instanceof HostexUncertainSendError) {
-        const [updated] = await this.prisma.$transaction([
-          this.prisma.hostexBookingAutomation.update({
-            where: { id },
-            data: { status: HostexDeliveryStatus.UNKNOWN, lastError: error.message }
-          }),
-          this.prisma.hostexMessageDelivery.update({
-            where: { id: attempt.id },
-            data: { status: HostexDeliveryStatus.UNKNOWN, lastError: error.message }
-          })
-        ]);
-        return updated;
+        const batch = this.db.firestore.batch();
+        batch.update(autoRef, { status: "unknown", lastError: error.message, updatedAt: now });
+        batch.update(attemptRef, { status: "unknown", lastError: error.message, updatedAt: now });
+        await batch.commit();
+        return (await autoRef.get()).data() ?? null;
       }
       if (error instanceof HostexApiError && isRetryable(error)) {
-        const current = await this.prisma.hostexBookingAutomation.findUnique({
-          where: { id },
-          include: { invite: true }
-        });
-        const retryAt = nextRetryAt(current?.attempts ?? 1, error.retryAfterSeconds);
+        const retryAt = nextRetryAt(claimed.attempts, error.retryAfterSeconds);
         const retryAllowed =
-          (current?.attempts ?? 5) < 5 &&
-          retryAt < endOfCheckInDay(dateOnly(current!.invite.checkIn), this.timeZone());
-        const status = retryAllowed ? HostexDeliveryStatus.RETRY_WAIT : HostexDeliveryStatus.BLOCKED;
+          claimed.attempts < 5 && retryAt < endOfCheckInDay(invite.checkIn, this.timeZone());
+        const status: HostexDeliveryStatusValue = retryAllowed ? "retry_wait" : "blocked";
         if (retryAllowed) await this.jobs?.wakeAt("hostex.deliveries", retryAt);
-        const [updated] = await this.prisma.$transaction([
-          this.prisma.hostexBookingAutomation.update({
-            where: { id },
-            data: {
-              status,
-              nextAttemptAt: retryAllowed ? retryAt : null,
-              requestId: error.requestId,
-              lastError: error.message
-            }
-          }),
-          this.prisma.hostexMessageDelivery.update({
-            where: { id: attempt.id },
-            data: {
-              status,
-              nextAttemptAt: retryAllowed ? retryAt : null,
-              requestId: error.requestId,
-              lastError: error.message
-            }
-          })
-        ]);
-        return updated;
+        const patch = {
+          status,
+          nextAttemptAt: retryAllowed ? retryAt.toISOString() : null,
+          requestId: error.requestId,
+          lastError: error.message,
+          updatedAt: now
+        };
+        const batch = this.db.firestore.batch();
+        batch.update(autoRef, patch);
+        batch.update(attemptRef, patch);
+        await batch.commit();
+        return (await autoRef.get()).data() ?? null;
       }
-      const requestId = error instanceof HostexApiError ? error.requestId : null;
-      const lastError = safeError(error);
-      const [updated] = await this.prisma.$transaction([
-        this.prisma.hostexBookingAutomation.update({
-          where: { id },
-          data: { status: HostexDeliveryStatus.BLOCKED, requestId, lastError }
-        }),
-        this.prisma.hostexMessageDelivery.update({
-          where: { id: attempt.id },
-          data: { status: HostexDeliveryStatus.BLOCKED, requestId, lastError }
-        })
-      ]);
-      return updated;
+      const patch = {
+        status: "blocked" as const,
+        requestId: error instanceof HostexApiError ? error.requestId : null,
+        lastError: safeError(error),
+        updatedAt: now
+      };
+      const batch = this.db.firestore.batch();
+      batch.update(autoRef, patch);
+      batch.update(attemptRef, patch);
+      await batch.commit();
+      return (await autoRef.get()).data() ?? null;
     }
   }
 
   private async reconcileConversation(conversationId: string) {
-    const deliveries = await this.prisma.hostexBookingAutomation.findMany({
-      where: {
-        conversationId,
-        status: {
-          in: [HostexDeliveryStatus.SENDING, HostexDeliveryStatus.SENT, HostexDeliveryStatus.UNKNOWN]
-        }
-      },
-      select: { id: true }
-    });
-    for (const delivery of deliveries) await this.reconcileDelivery(delivery.id, false);
+    const snap = await this.db.hostexBookingAutomations
+      .where("conversationId", "==", conversationId)
+      .get();
+    for (const doc of snap.docs) {
+      const d = doc.data();
+      if (d.status === "sending" || d.status === "sent" || d.status === "unknown") {
+        await this.reconcileDelivery(d.id, false);
+      }
+    }
   }
 
   private async reconcileDelivery(id: string, markUnknownWhenMissing: boolean) {
-    const delivery = await this.prisma.hostexBookingAutomation.findUnique({
-      where: { id },
-      include: { invite: true }
-    });
+    const autoRef = this.db.hostexBookingAutomations.doc(id);
+    const delivery = (await autoRef.get()).data();
     if (!delivery?.conversationId) return false;
-    const guestUrl = this.guestUrl(delivery.invite.publicToken);
+    const invite = (await this.db.invites.doc(delivery.inviteId).get()).data();
+    if (!invite) return false;
+
+    const guestUrl = this.guestUrl(invite.publicToken);
     const conversation = await this.client.getConversation(delivery.conversationId);
     const found = conversation.messages.some(
       (message) => message.sender_role === "host" && message.content?.includes(guestUrl)
     );
+    const attemptsSnap = await this.db.hostexMessageDeliveries
+      .where("inviteId", "==", delivery.inviteId)
+      .get();
+    const automatedAttempts = attemptsSnap.docs
+      .map((doc) => doc.data())
+      .filter((d) => d.kind === "automated")
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
     if (found) {
-      const confirmedAt = new Date();
-      const latestAttempt = await this.prisma.hostexMessageDelivery.findFirst({
-        where: {
-          inviteId: delivery.inviteId,
-          kind: HostexDeliveryKind.AUTOMATED,
-          status: {
-            in: [HostexDeliveryStatus.SENDING, HostexDeliveryStatus.SENT, HostexDeliveryStatus.UNKNOWN]
-          }
-        },
-        orderBy: { createdAt: "desc" },
-        select: { id: true }
-      });
-      await this.prisma.$transaction([
-        this.prisma.hostexBookingAutomation.update({
-          where: { id },
-          data: {
-            status: HostexDeliveryStatus.CONFIRMED,
-            confirmedAt,
-            lastError: null
-          }
-        }),
-        ...(latestAttempt
-          ? [
-              this.prisma.hostexMessageDelivery.update({
-                where: { id: latestAttempt.id },
-                data: {
-                  status: HostexDeliveryStatus.CONFIRMED,
-                  confirmedAt,
-                  lastError: null
-                }
-              })
-            ]
-          : [])
-      ]);
-    } else if (markUnknownWhenMissing && delivery.status === HostexDeliveryStatus.SENDING) {
+      const now = new Date().toISOString();
+      const latest = automatedAttempts.find(
+        (d) => d.status === "sending" || d.status === "sent" || d.status === "unknown"
+      );
+      const batch = this.db.firestore.batch();
+      batch.update(autoRef, { status: "confirmed", confirmedAt: now, lastError: null, updatedAt: now });
+      if (latest) {
+        batch.update(this.db.hostexMessageDeliveries.doc(latest.id), {
+          status: "confirmed",
+          confirmedAt: now,
+          lastError: null,
+          updatedAt: now
+        });
+      }
+      await batch.commit();
+    } else if (markUnknownWhenMissing && delivery.status === "sending") {
+      const now = new Date().toISOString();
       const lastError = "Hostex send was interrupted before its outcome was recorded";
-      const latestAttempt = await this.prisma.hostexMessageDelivery.findFirst({
-        where: {
-          inviteId: delivery.inviteId,
-          kind: HostexDeliveryKind.AUTOMATED,
-          status: HostexDeliveryStatus.SENDING
-        },
-        orderBy: { createdAt: "desc" },
-        select: { id: true }
-      });
-      await this.prisma.$transaction([
-        this.prisma.hostexBookingAutomation.update({
-          where: { id },
-          data: { status: HostexDeliveryStatus.UNKNOWN, lastError }
-        }),
-        ...(latestAttempt
-          ? [
-              this.prisma.hostexMessageDelivery.update({
-                where: { id: latestAttempt.id },
-                data: { status: HostexDeliveryStatus.UNKNOWN, lastError }
-              })
-            ]
-          : [])
-      ]);
+      const latest = automatedAttempts.find((d) => d.status === "sending");
+      const batch = this.db.firestore.batch();
+      batch.update(autoRef, { status: "unknown", lastError, updatedAt: now });
+      if (latest) {
+        batch.update(this.db.hostexMessageDeliveries.doc(latest.id), {
+          status: "unknown",
+          lastError,
+          updatedAt: now
+        });
+      }
+      await batch.commit();
     }
     return found;
   }
 
   private async recoverStaleSending() {
-    const staleBefore = new Date(Date.now() - 10 * 60_000);
-    const stale = await this.prisma.hostexBookingAutomation.findMany({
-      where: { status: HostexDeliveryStatus.SENDING, lastAttemptAt: { lt: staleBefore } },
-      take: 10,
-      select: { id: true }
-    });
+    const staleBefore = new Date(Date.now() - 10 * 60_000).toISOString();
+    const snap = await this.db.hostexBookingAutomations.where("status", "==", "sending").get();
+    const stale = snap.docs
+      .map((doc) => doc.data())
+      .filter((d) => d.lastAttemptAt && d.lastAttemptAt < staleBefore)
+      .slice(0, 10);
     for (const delivery of stale) await this.reconcileDelivery(delivery.id, true);
   }
 
-  private async cancelDelivery(stayCode: string, reason: string) {
-    const booking = await this.prisma.booking.findUnique({ where: { stayCode } });
-    if (!booking) return;
-    const delivery = await this.prisma.hostexBookingAutomation.findUnique({
-      where: { bookingId: booking.id },
-      include: { invite: true }
-    });
-    await this.prisma.$transaction([
-      this.prisma.booking.update({
-        where: { id: booking.id },
-        data: { status: "cancelled", cancelledAt: new Date(), lastSyncedAt: new Date() }
-      }),
-      ...(delivery
-        ? [
-            this.prisma.hostexBookingAutomation.update({
-              where: { id: delivery.id },
-              data: { status: HostexDeliveryStatus.CANCELLED, nextAttemptAt: null, lastError: reason }
-            })
-          ]
-        : []),
-      this.prisma.invite.updateMany({
-        where: { bookingId: booking.id, status: InviteStatus.OPEN },
-        data: { expiresAt: new Date() }
-      })
+  private async cancelDelivery(
+    stayCode: string,
+    reason: string,
+    options?: { status?: string; cancelledAt?: string | null }
+  ) {
+    const bookingSnap = await this.db.bookings.where("stayCode", "==", stayCode).limit(1).get();
+    if (bookingSnap.empty) return;
+    const booking = bookingSnap.docs[0].data();
+    const now = new Date().toISOString();
+    const nextStatus = options?.status ?? "cancelled";
+    const nextCancelledAt =
+      options !== undefined
+        ? (options.cancelledAt ?? (nextStatus === "cancelled" ? (booking.cancelledAt ?? now) : null))
+        : (booking.cancelledAt ?? now);
+
+    const [autoSnap, invitesSnap] = await Promise.all([
+      this.db.hostexBookingAutomations.doc(booking.id).get(),
+      this.db.invites.where("bookingId", "==", booking.id).get()
     ]);
+
+    const batch = this.db.firestore.batch();
+    batch.update(bookingSnap.docs[0].ref, {
+      status: nextStatus,
+      cancelledAt: nextCancelledAt,
+      lastSyncedAt: now,
+      updatedAt: now
+    });
+    if (autoSnap.exists) {
+      batch.update(autoSnap.ref, {
+        status: "cancelled",
+        nextAttemptAt: null,
+        lastError: reason,
+        updatedAt: now
+      });
+    }
+    for (const invDoc of invitesSnap.docs) {
+      if (invDoc.data().status === "open") {
+        batch.update(invDoc.ref, { expiresAt: now });
+      }
+    }
+    await batch.commit();
   }
 
-  private async claimWebhookEvent() {
-    const candidate = await this.prisma.hostexWebhookEvent.findFirst({
-      where: {
-        status: { in: [HostexWebhookStatus.PENDING, HostexWebhookStatus.FAILED] },
-        attempts: { lt: 5 },
-        OR: [{ nextAttemptAt: null }, { nextAttemptAt: { lte: new Date() } }]
-      },
-      orderBy: { createdAt: "asc" }
-    });
+  private async claimWebhookEvent(): Promise<HostexWebhookEventDoc | null> {
+    const nowIso = new Date().toISOString();
+    const [pendingSnap, failedSnap] = await Promise.all([
+      this.db.webhookEvents.where("status", "==", "pending").limit(20).get(),
+      this.db.webhookEvents.where("status", "==", "failed").limit(20).get()
+    ]);
+    const candidates = [...pendingSnap.docs, ...failedSnap.docs]
+      .map((doc) => doc.data())
+      .filter((e) => e.attempts < 5 && (!e.nextAttemptAt || e.nextAttemptAt <= nowIso))
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    const candidate = candidates[0];
     if (!candidate) return null;
-    const claimed = await this.prisma.hostexWebhookEvent.updateMany({
-      where: {
-        id: candidate.id,
-        status: { in: [HostexWebhookStatus.PENDING, HostexWebhookStatus.FAILED] }
-      },
-      data: { status: HostexWebhookStatus.PROCESSING, attempts: { increment: 1 } }
+
+    const ref = this.db.webhookEvents.doc(candidate.id);
+    return this.db.firestore.runTransaction(async (tx) => {
+      const fresh = (await tx.get(ref)).data();
+      if (!fresh || (fresh.status !== "pending" && fresh.status !== "failed")) return null;
+      const nextAttempts = fresh.attempts + 1;
+      tx.update(ref, { status: "processing", attempts: nextAttempts });
+      return { ...fresh, status: "processing" as const, attempts: nextAttempts };
     });
-    if (!claimed.count) return null;
-    return { ...candidate, attempts: candidate.attempts + 1 };
   }
 
   private propertyId() {
     const value = Number(process.env.HOSTEX_PROPERTY_ID ?? "12684960");
-    if (!Number.isInteger(value) || value <= 0)
+    if (!Number.isInteger(value) || value <= 0) {
       throw new Error("HOSTEX_PROPERTY_ID must be a positive integer");
+    }
     return value;
   }
 
@@ -731,23 +790,23 @@ export class HostexService {
   }
 
   private automationEnabled() {
-    return (
-      process.env.ENABLE_BACKGROUND_WORKERS !== "false" &&
-      process.env.ENABLE_HOSTEX_INVITE_AUTOMATION === "true"
-    );
+    return process.env.ENABLE_HOSTEX_INVITE_AUTOMATION === "true";
   }
 }
 
-function isDeliveryDue(checkIn: Date, dueAt: Date, timeZone: string) {
+function isDeliveryDue(checkIn: string, dueAtIso: string, timeZone: string) {
   const now = new Date();
-  return now >= dueAt && now < endOfCheckInDay(dateOnly(checkIn), timeZone);
+  return now >= new Date(dueAtIso) && now < endOfCheckInDay(checkIn, timeZone);
 }
 
-function dateOnlyValue(value: string) {
-  return new Date(`${value}T00:00:00.000Z`);
-}
+function bookingValues(reservation: HostexReservation, checkIn: string, checkOut: string, nowIso: string) {
+  const guests = Array.isArray(reservation.guests)
+    ? reservation.guests
+        .map((guest) => sanitizeRecord(guest))
+        .filter((guest): guest is Record<string, unknown> => guest !== null)
+    : [];
+  const primaryGuest = reservation.guests?.find((guest) => guest.is_booker) ?? reservation.guests?.[0];
 
-function bookingValues(reservation: HostexReservation, checkIn: Date, checkOut: Date) {
   return {
     reservationCode: reservation.reservation_code,
     propertyId: reservation.property_id,
@@ -756,34 +815,59 @@ function bookingValues(reservation: HostexReservation, checkIn: Date, checkOut: 
     listingId: reservation.listing_id ?? null,
     status: reservation.status,
     stayStatus: reservation.stay_status ?? null,
-    guestName: reservation.guest_name ?? null,
-    guestEmail: reservation.guest_email ?? null,
-    guestPhone: reservation.guest_phone ?? null,
+    guestName: stringValue(reservation.guest_name) ?? stringValue(primaryGuest?.name) ?? reservation.guest_name ?? null,
+    guestEmail:
+      stringValue(reservation.guest_email) ?? stringValue(primaryGuest?.email) ?? reservation.guest_email ?? null,
+    guestPhone:
+      stringValue(reservation.guest_phone) ?? stringValue(primaryGuest?.phone) ?? reservation.guest_phone ?? null,
     numberOfGuests: reservation.number_of_guests ?? null,
     numberOfAdults: reservation.number_of_adults ?? null,
     numberOfChildren: reservation.number_of_children ?? null,
+    numberOfInfants: reservation.number_of_infants ?? null,
+    numberOfPets: reservation.number_of_pets ?? null,
     conversationId: reservation.conversation_id ?? null,
     checkIn,
     checkOut,
-    bookedAt: optionalDate(reservation.booked_at),
-    cancelledAt: optionalDate(reservation.cancelled_at),
-    lastSyncedAt: new Date(),
+    bookedAt: optionalIso(reservation.booked_at),
+    cancelledAt: optionalIso(reservation.cancelled_at),
+    hostexCreatedAt: optionalIso(reservation.created_at),
+    creator: reservation.creator ?? null,
+    rates: sanitizeRecord(reservation.rates),
+    payment: sanitizeRecord(reservation.payment),
+    checkInDetails: sanitizeRecord(reservation.check_in_details),
+    remarks: reservation.remarks ?? null,
+    channelRemarks: reservation.channel_remarks ?? null,
+    tags: Array.isArray(reservation.tags)
+      ? reservation.tags.filter((tag): tag is string => typeof tag === "string")
+      : [],
+    customChannel: sanitizeRecord(reservation.custom_channel),
+    guests,
+    customFields: sanitizeRecord(reservation.custom_fields),
+    inReservationBox: typeof reservation.in_reservation_box === "boolean" ? reservation.in_reservation_box : null,
+    additionalFees: Array.isArray(reservation.additional_fees)
+      ? reservation.additional_fees
+          .map((item) => sanitizeRecord(item))
+          .filter((item): item is Record<string, unknown> => item !== null)
+      : [],
+    checkinGuideImages: Array.isArray(reservation.checkin_guide_images)
+      ? reservation.checkin_guide_images
+          .map((item) => sanitizeRecord(item))
+          .filter((item): item is Record<string, unknown> => item !== null)
+      : [],
+    channelDetails: sanitizeRecord(reservation.channel_details),
+    lastSyncedAt: nowIso,
     stayCode: reservation.stay_code
   };
 }
 
-function optionalDate(value: string | null | undefined) {
+function optionalIso(value: string | null | undefined) {
   if (!value) return null;
   const parsed = new Date(value);
-  return Number.isNaN(parsed.getTime()) ? null : parsed;
+  return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
 }
 
 function minDate(first: string, second: string) {
   return first < second ? first : second;
-}
-
-function dateOnly(value: Date) {
-  return value.toISOString().slice(0, 10);
 }
 
 function hashToken(token: string) {
@@ -799,17 +883,21 @@ function isRetryable(error: HostexApiError) {
   return code === 429 || code >= 500;
 }
 
-function isSentStatus(status: HostexDeliveryStatus) {
-  return status === HostexDeliveryStatus.SENT || status === HostexDeliveryStatus.CONFIRMED;
+function nextRetryAt(attempts: number, retryAfterSeconds?: number) {
+  const delaySeconds = retryAfterSeconds ?? Math.min(60 * 2 ** Math.max(attempts - 1, 0), 3600);
+  return new Date(Date.now() + delaySeconds * 1000);
 }
 
-function nextRetryAt(attempts: number, retryAfterSeconds?: number) {
-  const delays = [300, 900, 3600, 21_600];
-  const seconds = Math.max(
-    retryAfterSeconds ?? 0,
-    delays[Math.min(Math.max(attempts - 1, 0), delays.length - 1)]
-  );
-  return new Date(Date.now() + seconds * 1000);
+function safeError(error: unknown) {
+  const message = error instanceof Error ? error.message : "Hostex request failed";
+  return message.replace(/[A-Za-z0-9_-]{24,}/g, "[redacted]").slice(0, 500);
+}
+
+function secureEqual(left: string | undefined, right: string | undefined) {
+  if (!left || !right) return false;
+  const a = Buffer.from(left);
+  const b = Buffer.from(right);
+  return a.length === b.length && timingSafeEqual(a, b);
 }
 
 function stringValue(value: unknown) {
@@ -817,29 +905,63 @@ function stringValue(value: unknown) {
 }
 
 function numberValue(value: unknown) {
-  const number = Number(value);
-  return Number.isInteger(number) ? number : null;
+  if (value === null || value === undefined || value === "" || typeof value === "boolean") return null;
+  const parsed = Number(value);
+  return Number.isInteger(parsed) ? parsed : null;
+}
+
+function recordValue(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function sanitizeValue(value: unknown, depth = 0): unknown {
+  if (depth > 8) return null;
+  if (value === null || typeof value === "string" || typeof value === "boolean") return value;
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => {
+        const sanitized = sanitizeValue(item, depth + 1);
+        return Array.isArray(sanitized) ? JSON.stringify(sanitized) : sanitized;
+      })
+      .filter((item) => item !== undefined);
+  }
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (entry === undefined) continue;
+      const sanitized = sanitizeValue(entry, depth + 1);
+      if (sanitized !== undefined) out[key] = sanitized;
+    }
+    return out;
+  }
+  return undefined;
+}
+
+function sanitizeRecord(value: unknown): Record<string, unknown> | null {
+  const record = recordValue(value);
+  if (!record) return null;
+  return sanitizeValue(record) as Record<string, unknown>;
+}
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, entry]) => entry !== undefined)
+    .sort(([left], [right]) => left.localeCompare(right));
+  return `{${entries.map(([key, entry]) => `${JSON.stringify(key)}:${canonicalJson(entry)}`).join(",")}}`;
 }
 
 function parseTimestamp(value: unknown) {
-  if (typeof value !== "string") throw new Error("Hostex webhook timestamp is required");
-  const timestamp = new Date(value);
-  if (Number.isNaN(timestamp.getTime())) throw new Error("Hostex webhook timestamp is invalid");
-  return timestamp;
-}
-
-function safeError(error: unknown) {
-  const message = error instanceof Error ? error.message : "Hostex automation failed";
-  return message.slice(0, 500);
-}
-
-function isUniqueConstraint(error: unknown) {
-  return Boolean(error && typeof error === "object" && "code" in error && error.code === "P2002");
-}
-
-function secureEqual(provided: string | undefined, expected: string) {
-  if (!provided) return false;
-  const providedBytes = Buffer.from(provided);
-  const expectedBytes = Buffer.from(expected);
-  return providedBytes.length === expectedBytes.length && timingSafeEqual(providedBytes, expectedBytes);
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return new Date(value > 1e12 ? value : value * 1000);
+  }
+  if (typeof value === "string" && value.trim()) {
+    const parsed = new Date(value);
+    if (!Number.isNaN(parsed.getTime())) return parsed;
+  }
+  return new Date();
 }
