@@ -14,8 +14,7 @@ export type StoredObject = {
 };
 
 export class StorageService {
-  private readonly bucketName =
-    process.env.GCS_BUCKET?.trim() || process.env.S3_BUCKET?.trim() || requiredEnv("GCS_BUCKET");
+  private readonly bucketName = requiredEnv("GCS_BUCKET");
   private readonly storage = new Storage();
 
   private file(key: string): File {

@@ -29,8 +29,7 @@ export const FONT_SANS = "'Helvetica Neue',Helvetica,Arial,sans-serif";
 export const FONT_MONO = "Menlo,Consolas,'SFMono-Regular',monospace";
 
 /**
- * Icons and illustrations are PNGs (see scripts/generate-email-icons.mjs) in a public-read S3 bucket.
- * Only the email/ prefix is public. Sync with: aws s3 sync frontend/public/email s3://<bucket>/email
+ * Icons and illustrations are PNGs (see scripts/generate-email-icons.mjs) served from Firebase Hosting at /email.
  */
 export function emailAssetBase() {
   const origin = process.env.PUBLIC_APP_URL?.trim().replace(/\/+$/, "") || "https://cozy-d714.web.app";
