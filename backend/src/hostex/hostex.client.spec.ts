@@ -86,6 +86,27 @@ describe("HostexClient", () => {
     expect(options?.method).toBe("POST");
     expect(options?.body).toBe(JSON.stringify({ message: "Guest form URL" }));
   });
+
+  it("fetches all stays for a reservation code via getReservationsByCode", async () => {
+    const fetchMock = jest.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          error_code: 200,
+          data: {
+            reservations: [
+              { reservation_code: "RES-9", stay_code: "STAY-9A" },
+              { reservation_code: "RES-9", stay_code: "STAY-9B" }
+            ]
+          }
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    );
+    global.fetch = fetchMock;
+
+    await expect(new HostexClient().getReservationsByCode("RES-9")).resolves.toHaveLength(2);
+    expect(requestUrl(fetchMock.mock.calls[0][0])).toContain("reservation_code=RES-9");
+  });
 });
 
 function requestUrl(value: string | URL | Request) {

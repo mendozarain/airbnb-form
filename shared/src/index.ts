@@ -222,8 +222,25 @@ export type BookingDetail = BookingSummary & {
   listingId?: string | null;
   numberOfAdults?: number | null;
   numberOfChildren?: number | null;
+  numberOfInfants?: number | null;
+  numberOfPets?: number | null;
   bookedAt?: string | null;
   cancelledAt?: string | null;
+  hostexCreatedAt?: string | null;
+  creator?: string | null;
+  rates?: Record<string, unknown> | null;
+  payment?: Record<string, unknown> | null;
+  checkInDetails?: Record<string, unknown> | null;
+  remarks?: string | null;
+  channelRemarks?: string | null;
+  tags?: string[];
+  customChannel?: Record<string, unknown> | null;
+  guests?: Array<Record<string, unknown>>;
+  customFields?: Record<string, unknown> | null;
+  inReservationBox?: boolean | null;
+  additionalFees?: Array<Record<string, unknown>>;
+  checkinGuideImages?: Array<Record<string, unknown>>;
+  channelDetails?: Record<string, unknown> | null;
   registrations: BookingRegistration[];
 };
 

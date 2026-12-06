@@ -36,11 +36,28 @@ export type BookingDoc = {
   numberOfGuests: number | null;
   numberOfAdults: number | null;
   numberOfChildren: number | null;
+  numberOfInfants?: number | null;
+  numberOfPets?: number | null;
   conversationId: string | null;
   checkIn: string; // YYYY-MM-DD
   checkOut: string; // YYYY-MM-DD
   bookedAt: string | null;
   cancelledAt: string | null;
+  hostexCreatedAt?: string | null;
+  creator?: string | null;
+  rates?: Record<string, unknown> | null;
+  payment?: Record<string, unknown> | null;
+  checkInDetails?: Record<string, unknown> | null;
+  remarks?: string | null;
+  channelRemarks?: string | null;
+  tags?: string[];
+  customChannel?: Record<string, unknown> | null;
+  guests?: Array<Record<string, unknown>>;
+  customFields?: Record<string, unknown> | null;
+  inReservationBox?: boolean | null;
+  additionalFees?: Array<Record<string, unknown>>;
+  checkinGuideImages?: Array<Record<string, unknown>>;
+  channelDetails?: Record<string, unknown> | null;
   lastSyncedAt: string;
   createdAt: string;
   updatedAt: string;
@@ -184,12 +201,15 @@ export type HostexWebhookEventDoc = {
   id: string;
   dedupeKey: string;
   event: string;
+  eventId?: string | null;
   reservationCode: string | null;
   stayCode: string | null;
   propertyId: number | null;
+  listingId?: string | null;
   conversationId: string | null;
   messageId: string | null;
   eventTimestamp: string;
+  payload?: Record<string, unknown> | null;
   status: HostexWebhookStatusValue;
   attempts: number;
   nextAttemptAt: string | null;

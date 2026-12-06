@@ -27,14 +27,27 @@ const DELIVERY_MESSAGE = (firstName: string, guestUrl: string) =>
 
 const AUTOMATIC_SENDABLE: HostexDeliveryStatusValue[] = ["scheduled", "retry_wait"];
 
+const ACTIONABLE_WEBHOOK_EVENTS = new Set([
+  "reservation_created",
+  "reservation_updated",
+  "reservation_cancelled",
+  "message_created"
+]);
+
+const WEBHOOK_BATCH_SIZE = 10;
+
 type HostexWebhookPayload = {
   event?: unknown;
+  event_type?: unknown;
+  event_id?: unknown;
   reservation_code?: unknown;
   stay_code?: unknown;
   property_id?: unknown;
+  listing_id?: unknown;
   conversation_id?: unknown;
   message_id?: unknown;
   timestamp?: unknown;
+  data?: unknown;
   [key: string]: unknown;
 };
 
@@ -98,41 +111,64 @@ export class HostexService {
   }
 
   async enqueueWebhook(payload: HostexWebhookPayload) {
-    const event = stringValue(payload.event);
-    if (!event || !["reservation_created", "reservation_updated", "message_created"].includes(event)) {
+    const data = recordValue(payload.data);
+    const event = stringValue(payload.event) ?? stringValue(payload.event_type);
+    if (!event) {
       return { ok: true, ignored: true };
     }
 
-    const timestamp = parseTimestamp(payload.timestamp);
+    const timestamp = parseTimestamp(payload.timestamp ?? data?.timestamp);
+    const eventId = stringValue(payload.event_id) ?? stringValue(data?.event_id);
+    const sanitizedPayload = sanitizeRecord(payload);
     const values = {
       event,
-      reservationCode: stringValue(payload.reservation_code),
-      stayCode: stringValue(payload.stay_code),
-      propertyId: numberValue(payload.property_id),
-      conversationId: stringValue(payload.conversation_id),
-      messageId: stringValue(payload.message_id),
-      eventTimestamp: timestamp.toISOString()
+      eventId,
+      reservationCode: stringValue(payload.reservation_code) ?? stringValue(data?.reservation_code),
+      stayCode: stringValue(payload.stay_code) ?? stringValue(data?.stay_code),
+      propertyId: numberValue(payload.property_id) ?? numberValue(data?.property_id),
+      listingId: stringValue(payload.listing_id) ?? stringValue(data?.listing_id),
+      conversationId: stringValue(payload.conversation_id) ?? stringValue(data?.conversation_id),
+      messageId: stringValue(payload.message_id) ?? stringValue(data?.message_id),
+      eventTimestamp: timestamp.toISOString(),
+      payload: sanitizedPayload
     };
-    const dedupeKey = createHash("sha256").update(JSON.stringify(values)).digest("hex");
+    const dedupeInput = eventId
+      ? { event, eventId }
+      : {
+          event: values.event,
+          reservationCode: values.reservationCode,
+          stayCode: values.stayCode,
+          propertyId: values.propertyId,
+          listingId: values.listingId,
+          conversationId: values.conversationId,
+          messageId: values.messageId,
+          eventTimestamp: values.eventTimestamp,
+          payload: sanitizedPayload
+        };
+    const dedupeKey = createHash("sha256").update(canonicalJson(dedupeInput)).digest("hex");
     const now = new Date();
+    const isActionable = ACTIONABLE_WEBHOOK_EVENTS.has(event) || event.startsWith("reservation_");
 
     const doc: HostexWebhookEventDoc = {
       id: dedupeKey,
       dedupeKey,
       ...values,
-      status: "pending",
-      attempts: 0,
+      status: isActionable ? "pending" : "processed",
+      attempts: isActionable ? 0 : 1,
       nextAttemptAt: null,
       lastError: null,
       createdAt: now.toISOString(),
-      processedAt: null,
+      processedAt: isActionable ? null : now.toISOString(),
       expireAt: Timestamp.fromDate(new Date(now.getTime() + 30 * 86_400_000))
     };
 
     try {
       await this.db.webhookEvents.doc(dedupeKey).create(doc);
-      await this.jobs?.enqueue("hostex.webhooks");
-      return { ok: true, queued: true };
+      if (isActionable) {
+        await this.jobs?.enqueue("hostex.webhooks");
+        return { ok: true, queued: true };
+      }
+      return { ok: true, recorded: true };
     } catch (error) {
       if (isAlreadyExistsError(error)) return { ok: true, duplicate: true };
       throw error;
@@ -156,9 +192,11 @@ export class HostexService {
         }
       }
 
-      for (let index = 0; index < 10; index += 1) {
+      let processedCount = 0;
+      for (let index = 0; index < WEBHOOK_BATCH_SIZE; index += 1) {
         const event = await this.claimWebhookEvent();
         if (!event) break;
+        processedCount += 1;
         try {
           if (event.event === "message_created" && event.conversationId) {
             await this.reconcileConversation(event.conversationId);
@@ -166,6 +204,20 @@ export class HostexService {
             const reservation = await this.client.getReservation(event.reservationCode, event.stayCode);
             if (reservation) await this.syncReservation(reservation, this.automationEnabled());
             else await this.cancelDelivery(event.stayCode, "Reservation is no longer available in Hostex");
+          } else if (event.reservationCode) {
+            const reservations = await this.client.getReservationsByCode(event.reservationCode);
+            if (reservations.length > 0) {
+              for (const reservation of reservations) {
+                await this.syncReservation(reservation, this.automationEnabled());
+              }
+            } else {
+              const existingSnap = await this.db.bookings
+                .where("reservationCode", "==", event.reservationCode)
+                .get();
+              for (const doc of existingSnap.docs) {
+                await this.cancelDelivery(doc.data().stayCode, "Reservation is no longer available in Hostex");
+              }
+            }
           }
           await this.db.webhookEvents.doc(event.id).update({
             status: "processed",
@@ -183,14 +235,17 @@ export class HostexService {
           if (event.attempts < 5) await this.jobs?.wakeAt("hostex.webhooks", retryAt);
         }
       }
+      if (processedCount === WEBHOOK_BATCH_SIZE) {
+        const remaining = await this.db.webhookEvents.where("status", "==", "pending").limit(1).get();
+        if (!remaining.empty) await this.jobs?.enqueue("hostex.webhooks");
+      }
     } finally {
       this.processingWebhooks = false;
     }
   }
 
   async scheduledReservationSync() {
-    if (!this.automationEnabled()) return;
-    await this.syncUpcoming(true);
+    await this.syncUpcoming(this.automationEnabled());
   }
 
   async processDeliveryQueue() {
@@ -219,20 +274,17 @@ export class HostexService {
       const start = addDaysToDateOnly(today, -730);
       const end = addDaysToDateOnly(today, 365);
       let found = 0;
-      for (const status of ["accepted", "cancelled"]) {
-        let cursor = start;
-        while (cursor <= end) {
-          const chunkEnd = minDate(addDaysToDateOnly(cursor, 179), end);
-          const reservations = await this.client.listReservations({
-            propertyId: this.propertyId(),
-            status,
-            startCheckIn: cursor,
-            endCheckIn: chunkEnd
-          });
-          found += reservations.length;
-          for (const reservation of reservations) await this.syncReservation(reservation, false);
-          cursor = addDaysToDateOnly(chunkEnd, 1);
-        }
+      let cursor = start;
+      while (cursor <= end) {
+        const chunkEnd = minDate(addDaysToDateOnly(cursor, 179), end);
+        const reservations = await this.client.listReservations({
+          propertyId: this.propertyId(),
+          startCheckIn: cursor,
+          endCheckIn: chunkEnd
+        });
+        found += reservations.length;
+        for (const reservation of reservations) await this.syncReservation(reservation, false);
+        cursor = addDaysToDateOnly(chunkEnd, 1);
       }
       return { ok: true, found, sent: 0 };
     } finally {
@@ -267,7 +319,6 @@ export class HostexService {
       const today = localDate(new Date(), timeZone);
       const reservations = await this.client.listReservations({
         propertyId: this.propertyId(),
-        status: "accepted",
         startCheckIn: today,
         endCheckIn: addDaysToDateOnly(today, 1)
       });
@@ -284,45 +335,57 @@ export class HostexService {
 
   private async syncReservation(reservation: HostexReservation, sendDue: boolean) {
     if (reservation.property_id !== this.propertyId()) return null;
+    const booking = await this.upsertBooking(reservation);
     if (reservation.status !== "accepted") {
-      await this.cancelDelivery(reservation.stay_code, `Reservation status is ${reservation.status}`);
+      await this.cancelDelivery(reservation.stay_code, `Reservation status is ${reservation.status}`, {
+        status: reservation.status,
+        cancelledAt: optionalIso(reservation.cancelled_at)
+      });
       return null;
     }
 
-    const delivery = await this.upsertAcceptedReservation(reservation);
+    const delivery = await this.upsertAcceptedReservation(reservation, booking);
     if (!sendDue || !isDeliveryDue(delivery.invite.checkIn, delivery.dueAt, this.timeZone())) {
       return delivery;
     }
     return this.sendDelivery(delivery.id, false, false);
   }
 
-  private async upsertAcceptedReservation(reservation: HostexReservation) {
-    const dueAt = deliveryDueAt(reservation.check_in_date, this.timeZone()).toISOString();
-    const expiresAt = new Date(Date.parse(dueAt) + 7 * 86_400_000).toISOString();
+  private async upsertBooking(reservation: HostexReservation) {
     const checkIn = reservation.check_in_date.slice(0, 10);
     const checkOut = reservation.check_out_date.slice(0, 10);
     const now = new Date().toISOString();
 
     const bookingSnap = await this.db.bookings.where("stayCode", "==", reservation.stay_code).limit(1).get();
-    let booking: BookingDoc;
     if (!bookingSnap.empty) {
       const existingBooking = bookingSnap.docs[0].data();
-      booking = {
+      const booking: BookingDoc = {
         ...existingBooking,
         ...bookingValues(reservation, checkIn, checkOut, now),
         updatedAt: now
       };
       await bookingSnap.docs[0].ref.set(booking);
-    } else {
-      const id = randomUUID();
-      booking = {
-        id,
-        ...bookingValues(reservation, checkIn, checkOut, now),
-        createdAt: now,
-        updatedAt: now
-      };
-      await this.db.bookings.doc(id).set(booking);
+      return booking;
     }
+
+    const id = randomUUID();
+    const booking: BookingDoc = {
+      id,
+      ...bookingValues(reservation, checkIn, checkOut, now),
+      createdAt: now,
+      updatedAt: now
+    };
+    await this.db.bookings.doc(id).set(booking);
+    return booking;
+  }
+
+  private async upsertAcceptedReservation(reservation: HostexReservation, existingOrNewBooking?: BookingDoc) {
+    const dueAt = deliveryDueAt(reservation.check_in_date, this.timeZone()).toISOString();
+    const expiresAt = new Date(Date.parse(dueAt) + 7 * 86_400_000).toISOString();
+    const checkIn = reservation.check_in_date.slice(0, 10);
+    const checkOut = reservation.check_out_date.slice(0, 10);
+    const now = new Date().toISOString();
+    const booking = existingOrNewBooking ?? (await this.upsertBooking(reservation));
 
     const autoRef = this.db.hostexBookingAutomations.doc(booking.id);
     const existingAuto = (await autoRef.get()).data();
@@ -641,11 +704,20 @@ export class HostexService {
     for (const delivery of stale) await this.reconcileDelivery(delivery.id, true);
   }
 
-  private async cancelDelivery(stayCode: string, reason: string) {
+  private async cancelDelivery(
+    stayCode: string,
+    reason: string,
+    options?: { status?: string; cancelledAt?: string | null }
+  ) {
     const bookingSnap = await this.db.bookings.where("stayCode", "==", stayCode).limit(1).get();
     if (bookingSnap.empty) return;
     const booking = bookingSnap.docs[0].data();
     const now = new Date().toISOString();
+    const nextStatus = options?.status ?? "cancelled";
+    const nextCancelledAt =
+      options !== undefined
+        ? (options.cancelledAt ?? (nextStatus === "cancelled" ? (booking.cancelledAt ?? now) : null))
+        : (booking.cancelledAt ?? now);
 
     const [autoSnap, invitesSnap] = await Promise.all([
       this.db.hostexBookingAutomations.doc(booking.id).get(),
@@ -654,8 +726,8 @@ export class HostexService {
 
     const batch = this.db.firestore.batch();
     batch.update(bookingSnap.docs[0].ref, {
-      status: "cancelled",
-      cancelledAt: now,
+      status: nextStatus,
+      cancelledAt: nextCancelledAt,
       lastSyncedAt: now,
       updatedAt: now
     });
@@ -728,6 +800,13 @@ function isDeliveryDue(checkIn: string, dueAtIso: string, timeZone: string) {
 }
 
 function bookingValues(reservation: HostexReservation, checkIn: string, checkOut: string, nowIso: string) {
+  const guests = Array.isArray(reservation.guests)
+    ? reservation.guests
+        .map((guest) => sanitizeRecord(guest))
+        .filter((guest): guest is Record<string, unknown> => guest !== null)
+    : [];
+  const primaryGuest = reservation.guests?.find((guest) => guest.is_booker) ?? reservation.guests?.[0];
+
   return {
     reservationCode: reservation.reservation_code,
     propertyId: reservation.property_id,
@@ -736,17 +815,46 @@ function bookingValues(reservation: HostexReservation, checkIn: string, checkOut
     listingId: reservation.listing_id ?? null,
     status: reservation.status,
     stayStatus: reservation.stay_status ?? null,
-    guestName: reservation.guest_name ?? null,
-    guestEmail: reservation.guest_email ?? null,
-    guestPhone: reservation.guest_phone ?? null,
+    guestName: stringValue(reservation.guest_name) ?? stringValue(primaryGuest?.name) ?? reservation.guest_name ?? null,
+    guestEmail:
+      stringValue(reservation.guest_email) ?? stringValue(primaryGuest?.email) ?? reservation.guest_email ?? null,
+    guestPhone:
+      stringValue(reservation.guest_phone) ?? stringValue(primaryGuest?.phone) ?? reservation.guest_phone ?? null,
     numberOfGuests: reservation.number_of_guests ?? null,
     numberOfAdults: reservation.number_of_adults ?? null,
     numberOfChildren: reservation.number_of_children ?? null,
+    numberOfInfants: reservation.number_of_infants ?? null,
+    numberOfPets: reservation.number_of_pets ?? null,
     conversationId: reservation.conversation_id ?? null,
     checkIn,
     checkOut,
     bookedAt: optionalIso(reservation.booked_at),
     cancelledAt: optionalIso(reservation.cancelled_at),
+    hostexCreatedAt: optionalIso(reservation.created_at),
+    creator: reservation.creator ?? null,
+    rates: sanitizeRecord(reservation.rates),
+    payment: sanitizeRecord(reservation.payment),
+    checkInDetails: sanitizeRecord(reservation.check_in_details),
+    remarks: reservation.remarks ?? null,
+    channelRemarks: reservation.channel_remarks ?? null,
+    tags: Array.isArray(reservation.tags)
+      ? reservation.tags.filter((tag): tag is string => typeof tag === "string")
+      : [],
+    customChannel: sanitizeRecord(reservation.custom_channel),
+    guests,
+    customFields: sanitizeRecord(reservation.custom_fields),
+    inReservationBox: typeof reservation.in_reservation_box === "boolean" ? reservation.in_reservation_box : null,
+    additionalFees: Array.isArray(reservation.additional_fees)
+      ? reservation.additional_fees
+          .map((item) => sanitizeRecord(item))
+          .filter((item): item is Record<string, unknown> => item !== null)
+      : [],
+    checkinGuideImages: Array.isArray(reservation.checkin_guide_images)
+      ? reservation.checkin_guide_images
+          .map((item) => sanitizeRecord(item))
+          .filter((item): item is Record<string, unknown> => item !== null)
+      : [],
+    channelDetails: sanitizeRecord(reservation.channel_details),
     lastSyncedAt: nowIso,
     stayCode: reservation.stay_code
   };
@@ -797,8 +905,54 @@ function stringValue(value: unknown) {
 }
 
 function numberValue(value: unknown) {
+  if (value === null || value === undefined || value === "" || typeof value === "boolean") return null;
   const parsed = Number(value);
   return Number.isInteger(parsed) ? parsed : null;
+}
+
+function recordValue(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function sanitizeValue(value: unknown, depth = 0): unknown {
+  if (depth > 8) return null;
+  if (value === null || typeof value === "string" || typeof value === "boolean") return value;
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => {
+        const sanitized = sanitizeValue(item, depth + 1);
+        return Array.isArray(sanitized) ? JSON.stringify(sanitized) : sanitized;
+      })
+      .filter((item) => item !== undefined);
+  }
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (entry === undefined) continue;
+      const sanitized = sanitizeValue(entry, depth + 1);
+      if (sanitized !== undefined) out[key] = sanitized;
+    }
+    return out;
+  }
+  return undefined;
+}
+
+function sanitizeRecord(value: unknown): Record<string, unknown> | null {
+  const record = recordValue(value);
+  if (!record) return null;
+  return sanitizeValue(record) as Record<string, unknown>;
+}
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, entry]) => entry !== undefined)
+    .sort(([left], [right]) => left.localeCompare(right));
+  return `{${entries.map(([key, entry]) => `${JSON.stringify(key)}:${canonicalJson(entry)}`).join(",")}}`;
 }
 
 function parseTimestamp(value: unknown) {

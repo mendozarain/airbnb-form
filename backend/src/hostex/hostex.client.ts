@@ -11,6 +11,21 @@ type HostexEnvelope<T> = {
   data?: T;
 };
 
+export type HostexReservationGuest = {
+  id?: number | string | null;
+  name?: string | null;
+  phone?: string | null;
+  email?: string | null;
+  id_type?: string | null;
+  id_number?: string | null;
+  gender?: string | null;
+  country?: string | null;
+  birthday?: string | null;
+  is_booker?: boolean | null;
+  id_images?: unknown[];
+  [key: string]: unknown;
+};
+
 export type HostexReservation = {
   reservation_code: string;
   stay_code: string;
@@ -28,9 +43,26 @@ export type HostexReservation = {
   number_of_guests?: number | null;
   number_of_adults?: number | null;
   number_of_children?: number | null;
+  number_of_infants?: number | null;
+  number_of_pets?: number | null;
   booked_at?: string | null;
+  created_at?: string | null;
   cancelled_at?: string | null;
+  creator?: string | null;
   conversation_id?: string | null;
+  rates?: Record<string, unknown> | null;
+  payment?: Record<string, unknown> | null;
+  check_in_details?: Record<string, unknown> | null;
+  remarks?: string | null;
+  channel_remarks?: string | null;
+  tags?: string[] | null;
+  custom_channel?: Record<string, unknown> | null;
+  guests?: HostexReservationGuest[] | null;
+  custom_fields?: Record<string, unknown> | null;
+  in_reservation_box?: boolean | null;
+  additional_fees?: Array<Record<string, unknown>> | null;
+  checkin_guide_images?: Array<Record<string, unknown>> | null;
+  channel_details?: Record<string, unknown> | null;
 };
 
 export type HostexConversation = {
@@ -102,13 +134,16 @@ export class HostexClient {
     return reservations;
   }
 
-  async getReservation(reservationCode: string, stayCode: string) {
+  async getReservationsByCode(reservationCode: string) {
     const payload = await this.request<{ reservations?: HostexReservation[] }>("GET", "/reservations", {
       query: { reservation_code: reservationCode, limit: 100, offset: 0 }
     });
-    return (
-      (payload.data?.reservations ?? []).find((reservation) => reservation.stay_code === stayCode) ?? null
-    );
+    return payload.data?.reservations ?? [];
+  }
+
+  async getReservation(reservationCode: string, stayCode: string) {
+    const reservations = await this.getReservationsByCode(reservationCode);
+    return reservations.find((reservation) => reservation.stay_code === stayCode) ?? null;
   }
 
   async getConversation(conversationId: string) {
