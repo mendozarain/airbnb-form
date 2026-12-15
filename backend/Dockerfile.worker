@@ -11,7 +11,6 @@ COPY package.json package-lock.json ./
 COPY backend/package.json backend/package.json
 COPY frontend/package.json frontend/package.json
 COPY shared/package.json shared/package.json
-COPY infra/package.json infra/package.json
 RUN NODE_ENV=development npm ci --workspace backend --workspace shared
 RUN npx playwright install --with-deps chromium
 
