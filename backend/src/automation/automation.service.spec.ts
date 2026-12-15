@@ -147,4 +147,56 @@ describe("AutomationService", () => {
     const updated = (await db.submissions.doc("submission-1").get()).data()!;
     expect(updated.status).toBe("submitted_email_sent");
   });
+
+  it("emails the entrance pass without platform chat when booking is direct", async () => {
+    const { db } = createMemoryFirestoreDb();
+    const now = new Date().toISOString();
+    await db.submissions.doc("submission-1").set(
+      makeSubmission({
+        status: "submitted_email_failed",
+        runs: [
+          {
+            id: "run-1",
+            status: "submitted_email_failed",
+            errorMessage: "temporary error",
+            screenshotStorageKey: "automation/pass-entrance-pass-before-submit.png",
+            createdAt: now,
+            finishedAt: now
+          }
+        ]
+      })
+    );
+
+    const template = { subject: "Entrance pass", html: "<p>Attached</p>" };
+    const storage = { getBytes: resolved(Buffer.from("png-bytes")) };
+    const email = { sendEntrancePass: resolved({ messageId: "message-2" }) };
+    const settings = { getEmailTemplate: resolved(template) };
+    const passImages = {
+      createUrl: jest.fn(() => "https://cozy-d714.web.app/api/entrance-pass/signed-token")
+    };
+    const chat = {
+      prepare: resolved({ id: null, submissionId: "submission-1" }),
+      emailSent: resolved(undefined),
+      emailFailed: resolved(undefined)
+    };
+
+    const service = new AutomationService(
+      db,
+      storage as never,
+      {} as never,
+      settings as never,
+      email as never,
+      passImages as never,
+      { maintain: resolved(undefined), queueMayRun: resolved(true) } as never,
+      chat as never
+    );
+
+    await expect(service.retryEmail("submission-1")).resolves.toEqual({
+      ok: true,
+      status: "submitted_email_sent"
+    });
+    expect(email.sendEntrancePass).toHaveBeenCalledTimes(1);
+    expect(chat.emailSent).not.toHaveBeenCalled();
+    expect(chat.emailFailed).not.toHaveBeenCalled();
+  });
 });

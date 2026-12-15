@@ -23,7 +23,7 @@ export function channelLabel(value: string) {
   if (normalized === "airbnb") return "Airbnb";
   if (normalized === "booking.com") return "Booking.com";
   if (normalized === "agoda") return "Agoda";
-  if (normalized === "booking_site") return "Direct";
+  if (normalized === "booking_site" || normalized === "direct" || normalized === "manual") return "Direct";
   return value;
 }
 

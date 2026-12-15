@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isDirectBooking } from "@cozy-d-714/shared";
 import { conflict, notFound } from "../common/errors.js";
 import type { FirestoreDb } from "../db/firestore.js";
 import type { EntrancePassDeliveryEmbedded } from "../db/types.js";
@@ -34,6 +35,9 @@ export class EntrancePassChatService {
     const invite = (await this.db.invites.doc(submission.inviteId).get()).data();
     const bookingId = submission.bookingId ?? invite?.bookingId ?? null;
     const booking = bookingId ? (await this.db.bookings.doc(bookingId).get()).data() : undefined;
+    if (booking && isDirectBooking(booking.channelType) && !booking.conversationId) {
+      return { id: null, submissionId };
+    }
     if (!booking?.conversationId) {
       throw conflict(
         "Email blocked: link this registration to its booking with a platform conversation, then retry email."

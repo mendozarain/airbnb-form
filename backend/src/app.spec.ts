@@ -120,6 +120,76 @@ describe("Hono API & Firebase Auth", () => {
     expect(pub.expectedGuestCount).toBe(1);
   });
 
+  it("creates, updates, exposes, and deletes a manual direct booking via /api/admin/bookings", async () => {
+    const { app } = setup();
+    const headers = {
+      Authorization: "Bearer valid-admin",
+      "Content-Type": "application/json"
+    };
+
+    // Rejects invalid date order
+    const badRes = await app.request("/api/admin/bookings", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        checkIn: "2027-02-15",
+        checkOut: "2027-02-12",
+        numberOfGuests: 2
+      })
+    });
+    expect(badRes.status).toBe(400);
+
+    // Creates direct booking + active invite
+    const createdRes = await app.request("/api/admin/bookings", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        guestName: "Ana Cruz",
+        guestEmail: "ana@example.com",
+        checkIn: "2027-02-10",
+        checkOut: "2027-02-12",
+        numberOfGuests: 2,
+        purpose: "Tenant"
+      })
+    });
+    expect(createdRes.status).toBe(200);
+    const created = (await createdRes.json()) as {
+      booking: { id: string; channelType: string; registrationStatus: string };
+      guestUrl: string;
+    };
+    expect(created.booking.channelType).toBe("direct");
+    expect(created.booking.registrationStatus).toBe("pending");
+
+    const token = created.guestUrl.split("/invite/")[1];
+    const publicRes = await app.request(`/api/invites/${token}`);
+    expect(publicRes.status).toBe(200);
+    expect(await publicRes.json()).toMatchObject({
+      checkIn: "2027-02-10",
+      checkOut: "2027-02-12",
+      expectedGuestCount: 2,
+      purpose: "Tenant"
+    });
+
+    // Updates direct booking
+    const patchRes = await app.request(`/api/admin/bookings/${created.booking.id}`, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({ numberOfGuests: 4, checkOut: "2027-02-14" })
+    });
+    expect(patchRes.status).toBe(200);
+    const patched = (await patchRes.json()) as { booking: { numberOfGuests: number; checkOut: string } };
+    expect(patched.booking.numberOfGuests).toBe(4);
+    expect(patched.booking.checkOut).toBe("2027-02-14");
+
+    // Deletes direct booking
+    const deleteRes = await app.request(`/api/admin/bookings/${created.booking.id}`, {
+      method: "DELETE",
+      headers: { Authorization: "Bearer valid-admin" }
+    });
+    expect(deleteRes.status).toBe(200);
+    expect(await deleteRes.json()).toEqual({ ok: true });
+  });
+
   it("rejects unauthenticated /internal/jobs calls in production", async () => {
     process.env.NODE_ENV = "production";
     process.env.GCP_TASKS_INVOKER_SA = "cozy-invoker@cozy-d714.iam.gserviceaccount.com";

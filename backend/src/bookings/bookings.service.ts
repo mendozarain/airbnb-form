@@ -1,8 +1,15 @@
 import { randomUUID } from "node:crypto";
-import { isRelayEmail } from "@cozy-d-714/shared";
+import { nanoid } from "nanoid";
+import {
+  clampExpectedGuestCount,
+  isDirectBooking,
+  isRelayEmail,
+  type ParsedCreateManualBookingInput,
+  type ParsedUpdateManualBookingInput
+} from "@cozy-d-714/shared";
 import type { AuditActor, AuditService } from "../audit/audit.service.js";
 import { type EmailService, renderRegistrationInviteEmail } from "../automation/email.service.js";
-import { conflict, notFound, serviceUnavailable } from "../common/errors.js";
+import { badRequest, conflict, notFound, serviceUnavailable } from "../common/errors.js";
 import { requiredEnv } from "../config/env.js";
 import type { FirestoreDb } from "../db/firestore.js";
 import type {
@@ -13,6 +20,8 @@ import type {
   SubmissionDoc
 } from "../db/types.js";
 import { HostexApiError, type HostexClient, HostexUncertainSendError } from "../hostex/hostex.client.js";
+import { deliveryDueAt } from "../hostex/hostex.time.js";
+import { hashToken } from "../invites/invites.service.js";
 import { bookingRegistrationStatus } from "./registration-status.js";
 
 const MESSAGE = (firstName: string, guestUrl: string) =>
@@ -73,6 +82,189 @@ export class BookingsService {
       .slice(0, 500);
 
     return { bookings: filtered.map(bookingSummary) };
+  }
+
+  async createManual(input: ParsedCreateManualBookingInput, actor?: AuditActor) {
+    const bookingId = randomUUID();
+    const inviteId = randomUUID();
+    const token = nanoid(32);
+    const now = new Date().toISOString();
+    const suffix = randomUUID().replace(/-/g, "").slice(0, 6).toUpperCase();
+    const reservationCode = `DIRECT-${input.checkIn.replaceAll("-", "")}-${suffix}`;
+    const numberOfGuests = clampExpectedGuestCount(input.numberOfGuests);
+    const timeZone = process.env.HOSTEX_TIMEZONE ?? "Asia/Manila";
+    const defaultExpiresAtMs = Math.max(
+      Date.now() + 7 * 86_400_000,
+      deliveryDueAt(input.checkIn, timeZone).getTime() + 7 * 86_400_000
+    );
+    const expiresAt = input.expiresAt
+      ? new Date(input.expiresAt).toISOString()
+      : new Date(defaultExpiresAtMs).toISOString();
+
+    const booking: BookingDoc = {
+      id: bookingId,
+      reservationCode,
+      stayCode: reservationCode,
+      propertyId: Number(process.env.HOSTEX_PROPERTY_ID ?? "12684960"),
+      channelType: "direct",
+      channelId: null,
+      listingId: null,
+      status: "accepted",
+      stayStatus: null,
+      guestName: input.guestName || "Direct guest",
+      guestEmail: input.guestEmail ?? null,
+      guestPhone: input.guestPhone ?? null,
+      numberOfGuests,
+      numberOfAdults: numberOfGuests,
+      numberOfChildren: 0,
+      conversationId: null,
+      checkIn: input.checkIn,
+      checkOut: input.checkOut,
+      bookedAt: now,
+      cancelledAt: null,
+      creator: actor?.email ?? "admin",
+      remarks: input.remarks ?? null,
+      lastSyncedAt: now,
+      createdAt: now,
+      updatedAt: now
+    };
+
+    const invite: InviteDoc = {
+      id: inviteId,
+      tokenHash: hashToken(token),
+      publicToken: token,
+      bookingId,
+      parentInviteId: null,
+      checkIn: input.checkIn,
+      checkOut: input.checkOut,
+      purpose: input.purpose,
+      status: "open",
+      expectedGuestCount: numberOfGuests,
+      expiresAt,
+      submittedAt: null,
+      revokedAt: null,
+      revokedReason: null,
+      createdAt: now
+    };
+
+    const batch = this.db.firestore.batch();
+    batch.set(this.db.bookings.doc(bookingId), booking);
+    batch.set(this.db.invites.doc(inviteId), invite);
+    await batch.commit();
+
+    await this.audit.record(actor, "booking.created", "booking", bookingId, {
+      reservationCode,
+      checkIn: booking.checkIn,
+      checkOut: booking.checkOut,
+      numberOfGuests,
+      purpose: invite.purpose,
+      inviteId
+    });
+
+    return {
+      booking: bookingSummary({ ...booking, invites: [{ ...invite, submission: null }] }),
+      inviteId,
+      guestUrl: inviteUrl(token),
+      expiresAt
+    };
+  }
+
+  async updateManual(id: string, input: ParsedUpdateManualBookingInput, actor?: AuditActor) {
+    const ref = this.db.bookings.doc(id);
+    const booking = (await ref.get()).data();
+    if (!booking) throw notFound("Booking not found");
+    if (!isDirectBooking(booking.channelType)) {
+      throw conflict("Only manual direct bookings can be edited");
+    }
+
+    const nextCheckIn = input.checkIn ?? booking.checkIn;
+    const nextCheckOut = input.checkOut ?? booking.checkOut;
+    if (nextCheckOut < nextCheckIn) {
+      throw badRequest("Check-out must be on or after check-in");
+    }
+
+    const now = new Date().toISOString();
+    const patch: Partial<BookingDoc> = { updatedAt: now };
+    if (input.guestName !== undefined) patch.guestName = input.guestName || "Direct guest";
+    if (input.guestEmail !== undefined) patch.guestEmail = input.guestEmail;
+    if (input.guestPhone !== undefined) patch.guestPhone = input.guestPhone;
+    if (input.checkIn !== undefined) patch.checkIn = input.checkIn;
+    if (input.checkOut !== undefined) patch.checkOut = input.checkOut;
+    if (input.numberOfGuests !== undefined) {
+      const count = clampExpectedGuestCount(input.numberOfGuests);
+      patch.numberOfGuests = count;
+      patch.numberOfAdults = count;
+    }
+    if (input.remarks !== undefined) patch.remarks = input.remarks;
+
+    const datesChanged = nextCheckIn !== booking.checkIn || nextCheckOut !== booking.checkOut;
+    const batch = this.db.firestore.batch();
+    batch.update(ref, patch);
+
+    if (datesChanged) {
+      const invitesSnap = await this.db.invites.where("bookingId", "==", id).get();
+      const timeZone = process.env.HOSTEX_TIMEZONE ?? "Asia/Manila";
+      const minExpiresAt = new Date(
+        Math.max(
+          Date.now() + 7 * 86_400_000,
+          deliveryDueAt(nextCheckIn, timeZone).getTime() + 7 * 86_400_000
+        )
+      ).toISOString();
+      for (const invDoc of invitesSnap.docs) {
+        const invite = invDoc.data();
+        if (invite.status === "open" && !invite.revokedAt) {
+          batch.update(invDoc.ref, {
+            checkIn: nextCheckIn,
+            checkOut: nextCheckOut,
+            ...(invite.expiresAt < minExpiresAt ? { expiresAt: minExpiresAt } : {})
+          });
+        }
+      }
+    }
+
+    await batch.commit();
+    await this.audit.record(actor, "booking.updated", "booking", id, {
+      checkIn: nextCheckIn,
+      checkOut: nextCheckOut,
+      numberOfGuests: patch.numberOfGuests ?? booking.numberOfGuests
+    });
+
+    return this.get(id);
+  }
+
+  async removeManual(id: string, actor?: AuditActor) {
+    const ref = this.db.bookings.doc(id);
+    const booking = (await ref.get()).data();
+    if (!booking) throw notFound("Booking not found");
+    if (!isDirectBooking(booking.channelType)) {
+      throw conflict("Only manual direct bookings can be deleted");
+    }
+
+    const [invitesSnap, subsSnap] = await Promise.all([
+      this.db.invites.where("bookingId", "==", id).get(),
+      this.db.submissions.where("bookingId", "==", id).limit(1).get()
+    ]);
+    if (!subsSnap.empty) {
+      throw conflict("Delete submitted registrations before removing this booking");
+    }
+    const inviteIds = invitesSnap.docs.map((doc) => doc.id);
+    for (let i = 0; i < inviteIds.length; i += 30) {
+      const chunk = inviteIds.slice(i, i + 30);
+      const linkedSubs = await this.db.submissions.where("inviteId", "in", chunk).limit(1).get();
+      if (!linkedSubs.empty) {
+        throw conflict("Delete submitted registrations before removing this booking");
+      }
+    }
+
+    const batch = this.db.firestore.batch();
+    for (const invDoc of invitesSnap.docs) batch.delete(invDoc.ref);
+    batch.delete(ref);
+    await batch.commit();
+
+    await this.audit.record(actor, "booking.deleted", "booking", id, {
+      reservationCode: booking.reservationCode
+    });
+    return { ok: true };
   }
 
   async get(id: string) {

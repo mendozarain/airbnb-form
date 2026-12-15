@@ -4,11 +4,13 @@ import {
   assignInviteBookingSchema,
   createBookingInviteSchema,
   createInviteSchema,
+  createManualBookingSchema,
   EMAIL_TEMPLATE_KINDS,
   emailInviteSchema,
   guestSubmissionSchema,
   regenerateInviteSchema,
   updateInviteSchema,
+  updateManualBookingSchema,
   updateSubmissionSchema,
   type EmailTemplate,
   type EmailTemplateKind
@@ -131,8 +133,19 @@ export function createApp(container: AppContainer, options: { verifyToken?: Toke
       })
     )
   );
+  admin.post("/bookings", async (c) => {
+    const body = await parseBody(c, createManualBookingSchema);
+    return c.json(await container.bookings.createManual(body, c.get("admin")));
+  });
   admin.get("/bookings/uncategorized/list", async (c) => c.json(await container.bookings.uncategorized()));
   admin.get("/bookings/:id", async (c) => c.json(await container.bookings.get(c.req.param("id"))));
+  admin.patch("/bookings/:id", async (c) => {
+    const body = await parseBody(c, updateManualBookingSchema);
+    return c.json(await container.bookings.updateManual(c.req.param("id"), body, c.get("admin")));
+  });
+  admin.delete("/bookings/:id", async (c) =>
+    c.json(await container.bookings.removeManual(c.req.param("id"), c.get("admin")))
+  );
   admin.post("/bookings/sync", async (c) => c.json(await container.background.start("admin.bookingsSync")));
   admin.post("/bookings/:id/invites", async (c) => {
     const body = await parseBody(c, createBookingInviteSchema);
