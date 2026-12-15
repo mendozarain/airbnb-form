@@ -29,6 +29,11 @@ export const MINOR_ID_CUTOFF = 16;
 export const SENIOR_ID_CUTOFF = 60;
 export const MAX_GUESTS = 10;
 
+/** True for manually created direct bookings (not synced from Hostex/OTAs). */
+export function isDirectBooking(channelType: string | null | undefined) {
+  return channelType?.trim().toLowerCase() === "direct";
+}
+
 /** OTA relay addresses (Booking.com, Agoda, Airbnb) that don't reach the guest's own inbox. */
 export function isRelayEmail(email: string | null | undefined) {
   if (!email?.trim()) return true;
@@ -92,6 +97,56 @@ export const emailInviteSchema = z.object({ email: z.string().trim().email("Ente
 
 export const assignInviteBookingSchema = z.object({ bookingId: z.string().min(1).nullable() });
 
+const optionalTrimmedString = (max: number) =>
+  z.preprocess(
+    (value) => (typeof value === "string" ? value.trim() || undefined : value),
+    z.string().max(max).optional()
+  );
+
+const nullableTrimmedString = (max: number) =>
+  z.preprocess(
+    (value) => (typeof value === "string" ? value.trim() || null : value),
+    z.string().max(max).nullable().optional()
+  );
+
+export const createManualBookingSchema = z
+  .object({
+    guestName: optionalTrimmedString(120),
+    guestEmail: z.preprocess(
+      (value) => (typeof value === "string" ? value.trim() || undefined : value),
+      z.string().email("Enter a valid email").optional()
+    ),
+    guestPhone: optionalTrimmedString(40),
+    checkIn: z.string().date(),
+    checkOut: z.string().date(),
+    numberOfGuests: expectedGuestCountSchema.default(1),
+    purpose: z.enum(PURPOSES, { message: "Purpose is required" }).default("Tenant"),
+    remarks: optionalTrimmedString(500),
+    expiresAt: z.string().datetime().optional()
+  })
+  .refine((value) => value.checkOut >= value.checkIn, {
+    message: "Check-out must be on or after check-in",
+    path: ["checkOut"]
+  });
+
+export const updateManualBookingSchema = z
+  .object({
+    guestName: optionalTrimmedString(120),
+    guestEmail: z.preprocess(
+      (value) => (typeof value === "string" ? value.trim() || null : value),
+      z.string().email("Enter a valid email").nullable().optional()
+    ),
+    guestPhone: nullableTrimmedString(40),
+    checkIn: z.string().date().optional(),
+    checkOut: z.string().date().optional(),
+    numberOfGuests: expectedGuestCountSchema.optional(),
+    remarks: nullableTrimmedString(500)
+  })
+  .refine((value) => !value.checkIn || !value.checkOut || value.checkOut >= value.checkIn, {
+    message: "Check-out must be on or after check-in",
+    path: ["checkOut"]
+  });
+
 export const guestSubmissionSchema = z
   .object({
     guestEmail: z.string().email("Guest email is required"),
@@ -145,6 +200,10 @@ export type UpdateInviteInput = z.infer<typeof updateInviteSchema>;
 export type RegenerateInviteInput = z.infer<typeof regenerateInviteSchema>;
 export type PublicInvite = z.infer<typeof publicInviteSchema>;
 export type EmailInviteInput = z.infer<typeof emailInviteSchema>;
+export type CreateManualBookingInput = z.input<typeof createManualBookingSchema>;
+export type ParsedCreateManualBookingInput = z.infer<typeof createManualBookingSchema>;
+export type UpdateManualBookingInput = z.input<typeof updateManualBookingSchema>;
+export type ParsedUpdateManualBookingInput = z.infer<typeof updateManualBookingSchema>;
 
 export type InviteSummary = {
   id: string;

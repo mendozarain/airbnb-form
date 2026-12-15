@@ -113,7 +113,8 @@ describe("entrance pass chat", () => {
   it("prepares, marks sent, and sends a confirmation once", async () => {
     const { service, hostex, db } = await fixture();
     const prepared = await service.prepare("submission-1");
-    await service.emailSent("submission-1", prepared.id);
+    expect(prepared.id).toBeTruthy();
+    await service.emailSent("submission-1", prepared.id!);
 
     expect(hostex.sendMessage).toHaveBeenCalledTimes(1);
     const sub = (await db.submissions.doc("submission-1").get()).data()!;
@@ -129,10 +130,22 @@ describe("entrance pass chat", () => {
     await expect(service.prepare("submission-1")).rejects.toThrow("Email blocked");
   });
 
+  it("skips platform chat without blocking email for manual direct bookings", async () => {
+    const { service, db } = await fixture();
+    await db.bookings.doc("booking-1").update({ channelType: "direct", conversationId: null });
+    await expect(service.prepare("submission-1")).resolves.toEqual({
+      id: null,
+      submissionId: "submission-1"
+    });
+    const sub = (await db.submissions.doc("submission-1").get()).data()!;
+    expect(sub.chatDeliveries).toEqual([]);
+  });
+
   it("does not send chat for failed email", async () => {
     const { service, hostex, db } = await fixture();
     const prepared = await service.prepare("submission-1");
-    await service.emailFailed("submission-1", prepared.id);
+    expect(prepared.id).toBeTruthy();
+    await service.emailFailed("submission-1", prepared.id!);
     expect(hostex.sendMessage).not.toHaveBeenCalled();
     const sub = (await db.submissions.doc("submission-1").get()).data()!;
     expect(sub.chatDeliveries[0].status).toBe("email_failed");
@@ -146,7 +159,8 @@ describe("entrance pass chat", () => {
         uncertain ? new HostexUncertainSendError(new Error("timeout")) : new HostexApiError("denied", 403)
       );
       const prepared = await service.prepare("submission-1");
-      await expect(service.emailSent("submission-1", prepared.id)).resolves.toBeUndefined();
+      expect(prepared.id).toBeTruthy();
+      await expect(service.emailSent("submission-1", prepared.id!)).resolves.toBeUndefined();
       const sub = (await db.submissions.doc("submission-1").get()).data()!;
       expect(sub.chatDeliveries[0].status).toBe(uncertain ? "unknown" : "failed");
     }

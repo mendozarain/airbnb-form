@@ -102,7 +102,7 @@ export class AutomationService {
     try {
       const screenshotBytes = await this.storage.getBytes(run.screenshotStorageKey!);
       if (!screenshotBytes) throw new Error("Entrance pass screenshot is missing from storage");
-      deliveryId = (await this.chat.prepare(submissionId)).id;
+      deliveryId = (await this.chat.prepare(submissionId)).id ?? undefined;
       const guests = [...submission.guests].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
       await this.email.sendEntrancePass(
         submission.guestEmail,
@@ -119,7 +119,7 @@ export class AutomationService {
         }
       );
       emailAccepted = true;
-      await this.chat.emailSent(submissionId, deliveryId);
+      if (deliveryId) await this.chat.emailSent(submissionId, deliveryId);
       await this.updateRunAndStatus(submissionId, run.id, "submitted_email_sent", "submitted_email_sent", null);
       return { ok: true, status: "submitted_email_sent" };
     } catch (error) {
@@ -164,7 +164,7 @@ export class AutomationService {
         try {
           const screenshotBytes = await this.storage.getBytes(result.screenshotKey);
           if (!screenshotBytes) throw new Error("Entrance pass screenshot is missing from storage");
-          deliveryId = (await this.chat.prepare(submissionId)).id;
+          deliveryId = (await this.chat.prepare(submissionId)).id ?? undefined;
           await this.email.sendEntrancePass(
             submission.guestEmail,
             await this.settings.getEmailTemplate(submission.purpose),
@@ -180,7 +180,7 @@ export class AutomationService {
             }
           );
           status = "submitted_email_sent";
-          await this.chat.emailSent(submissionId, deliveryId);
+          if (deliveryId) await this.chat.emailSent(submissionId, deliveryId);
         } catch (error) {
           if (deliveryId) await this.chat.emailFailed(submissionId, deliveryId);
           errorMessage = error instanceof Error ? error.message : "Could not email entrance pass";

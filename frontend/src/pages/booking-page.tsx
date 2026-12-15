@@ -6,14 +6,16 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Save,
   Send,
   Link2Off,
-  Mail
+  Mail,
+  Trash2
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams } from "react-router-dom";
 import { toast } from "sonner";
-import { PURPOSES, isRelayEmail, type BookingDetail, type Purpose } from "@cozy-d-714/shared";
+import { PURPOSES, isDirectBooking, isRelayEmail, type BookingDetail, type Purpose } from "@cozy-d-714/shared";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -48,6 +50,7 @@ function clampGuests(value: number) {
 
 export function BookingPage() {
   const { id = "" } = useParams();
+  const navigate = useNavigate();
   const [booking, setBooking] = useState<BookingDetail | null>(null);
   const [purpose, setPurpose] = useState<Purpose>("Visitor of Tenant");
   const [expiresAt, setExpiresAt] = useState(() =>
@@ -55,6 +58,18 @@ export function BookingPage() {
   );
   const [expectedGuestCount, setExpectedGuestCount] = useState(1);
   const [creating, setCreating] = useState(false);
+  const [editingBooking, setEditingBooking] = useState(false);
+  const [savingBooking, setSavingBooking] = useState(false);
+  const [deletingBooking, setDeletingBooking] = useState(false);
+  const [editDraft, setEditDraft] = useState({
+    guestName: "",
+    guestEmail: "",
+    guestPhone: "",
+    checkIn: "",
+    checkOut: "",
+    numberOfGuests: 1,
+    remarks: ""
+  });
 
   const [error, setError] = useState<string | null>(null);
 
@@ -83,6 +98,21 @@ export function BookingPage() {
     0,
     Math.round((Date.parse(booking.checkOut) - Date.parse(booking.checkIn)) / 86_400_000)
   );
+  const direct = isDirectBooking(booking.channelType);
+  const hasSubmissions = booking.registrations.some((registration) => Boolean(registration.submission));
+
+  const startEditingBooking = () => {
+    setEditDraft({
+      guestName: booking.guestName ?? "",
+      guestEmail: booking.guestEmail ?? "",
+      guestPhone: booking.guestPhone ?? "",
+      checkIn: booking.checkIn.slice(0, 10),
+      checkOut: booking.checkOut.slice(0, 10),
+      numberOfGuests: clampGuests(booking.numberOfGuests ?? 1),
+      remarks: booking.remarks ?? ""
+    });
+    setEditingBooking(true);
+  };
 
   return (
     <div className="space-y-6">
@@ -104,10 +134,168 @@ export function BookingPage() {
                 <span className="text-mono text-ink-muted">{booking.reservationCode}</span>
               </div>
             </div>
-            <Button variant="secondary" onClick={() => void load()}>
-              <RefreshCw className="size-4" /> Refresh
-            </Button>
+            <div className="flex flex-wrap gap-2">
+              {direct && !editingBooking && (
+                <Button variant="secondary" onClick={startEditingBooking}>
+                  <Edit3 className="size-4" /> Edit
+                </Button>
+              )}
+              {direct && !hasSubmissions && (
+                <AlertDialog>
+                  <AlertDialogTrigger asChild>
+                    <Button variant="secondary" disabled={deletingBooking} aria-label="Delete booking">
+                      <Trash2 className="size-4 text-danger" />
+                    </Button>
+                  </AlertDialogTrigger>
+                  <AlertDialogContent>
+                    <AlertDialogTitle>Delete this direct booking?</AlertDialogTitle>
+                    <AlertDialogDescription>
+                      This removes the booking and its unused registration links. This cannot be undone.
+                    </AlertDialogDescription>
+                    <AlertDialogFooter>
+                      <AlertDialogCancel>Cancel</AlertDialogCancel>
+                      <AlertDialogAction
+                        onClick={async () => {
+                          setDeletingBooking(true);
+                          try {
+                            await api.deleteManualBooking(booking.id);
+                            toast.success("Direct booking deleted");
+                            navigate("/admin/registrations");
+                          } catch (reason) {
+                            toast.error(reason instanceof Error ? reason.message : "Could not delete booking");
+                          } finally {
+                            setDeletingBooking(false);
+                          }
+                        }}
+                      >
+                        Delete
+                      </AlertDialogAction>
+                    </AlertDialogFooter>
+                  </AlertDialogContent>
+                </AlertDialog>
+              )}
+              <Button variant="secondary" onClick={() => void load()}>
+                <RefreshCw className="size-4" /> Refresh
+              </Button>
+            </div>
           </div>
+          {direct && editingBooking && (
+            <form
+              className="mt-5 space-y-4 border-t border-hairline pt-5"
+              onSubmit={async (event) => {
+                event.preventDefault();
+                if (!editDraft.checkIn || !editDraft.checkOut || editDraft.checkOut < editDraft.checkIn) return;
+                setSavingBooking(true);
+                try {
+                  const result = await api.updateManualBooking(booking.id, {
+                    guestName: editDraft.guestName.trim() || undefined,
+                    guestEmail: editDraft.guestEmail.trim() || null,
+                    guestPhone: editDraft.guestPhone.trim() || null,
+                    checkIn: editDraft.checkIn,
+                    checkOut: editDraft.checkOut,
+                    numberOfGuests: clampGuests(editDraft.numberOfGuests),
+                    remarks: editDraft.remarks.trim() || null
+                  });
+                  setBooking(result.booking);
+                  setEditingBooking(false);
+                  toast.success("Direct booking updated");
+                } catch (reason) {
+                  toast.error(reason instanceof Error ? reason.message : "Could not update booking");
+                } finally {
+                  setSavingBooking(false);
+                }
+              }}
+            >
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                <div className="space-y-2">
+                  <Label htmlFor="edit-booking-name">Guest name</Label>
+                  <Input
+                    id="edit-booking-name"
+                    value={editDraft.guestName}
+                    onChange={(event) => setEditDraft({ ...editDraft, guestName: event.target.value })}
+                  />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="edit-booking-checkin">Check-in</Label>
+                  <Input
+                    id="edit-booking-checkin"
+                    type="date"
+                    required
+                    value={editDraft.checkIn}
+                    onChange={(event) => {
+                      const next = event.target.value;
+                      setEditDraft({
+                        ...editDraft,
+                        checkIn: next,
+                        checkOut: next && editDraft.checkOut && next > editDraft.checkOut ? next : editDraft.checkOut
+                      });
+                    }}
+                  />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="edit-booking-checkout">Check-out</Label>
+                  <Input
+                    id="edit-booking-checkout"
+                    type="date"
+                    required
+                    min={editDraft.checkIn}
+                    value={editDraft.checkOut}
+                    onChange={(event) => setEditDraft({ ...editDraft, checkOut: event.target.value })}
+                  />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="edit-booking-guests">Guests</Label>
+                  <Input
+                    id="edit-booking-guests"
+                    type="number"
+                    min={1}
+                    max={10}
+                    required
+                    value={editDraft.numberOfGuests}
+                    onChange={(event) =>
+                      setEditDraft({ ...editDraft, numberOfGuests: clampGuests(Number(event.target.value)) })
+                    }
+                  />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="edit-booking-email">Email</Label>
+                  <Input
+                    id="edit-booking-email"
+                    type="email"
+                    placeholder="guest@example.com"
+                    value={editDraft.guestEmail}
+                    onChange={(event) => setEditDraft({ ...editDraft, guestEmail: event.target.value })}
+                  />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="edit-booking-phone">Phone</Label>
+                  <Input
+                    id="edit-booking-phone"
+                    type="tel"
+                    value={editDraft.guestPhone}
+                    onChange={(event) => setEditDraft({ ...editDraft, guestPhone: event.target.value })}
+                  />
+                </div>
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="edit-booking-remarks">Notes</Label>
+                <Input
+                  id="edit-booking-remarks"
+                  placeholder="Optional notes"
+                  value={editDraft.remarks}
+                  onChange={(event) => setEditDraft({ ...editDraft, remarks: event.target.value })}
+                />
+              </div>
+              <div className="flex justify-end gap-2">
+                <Button type="button" variant="secondary" onClick={() => setEditingBooking(false)}>
+                  Cancel
+                </Button>
+                <Button type="submit" loading={savingBooking} loadingText="Saving…">
+                  <Save className="size-4" /> Save changes
+                </Button>
+              </div>
+            </form>
+          )}
           <StatGrid
             className="mt-5"
             items={[
@@ -173,7 +361,9 @@ export function BookingPage() {
               <Plus className="size-4 text-green" />
               <h2 className="text-heading-s text-ink">Create booking link</h2>
             </div>
-            <p className="mt-1 text-sm text-ink-muted">Dates come from Hostex. Creating never sends.</p>
+            <p className="mt-1 text-sm text-ink-muted">
+              {direct ? "Dates come from this booking. Creating never sends." : "Dates come from Hostex. Creating never sends."}
+            </p>
             <div className="mt-4 space-y-2">
               <Label htmlFor="booking-purpose">Purpose</Label>
               <Select
@@ -197,7 +387,7 @@ export function BookingPage() {
                 onChange={(event) => setExpectedGuestCount(clampGuests(Number(event.target.value)))}
               />
               <p className="text-xs text-ink-muted">
-                Prefills from Hostex ({booking.numberOfGuests ?? "unknown"}). Guests must name everyone; only
+                Prefills from {direct ? "this booking" : "Hostex"} ({booking.numberOfGuests ?? "unknown"}). Guests must name everyone; only
                 the form-filler uploads an ID.
               </p>
             </div>
@@ -221,8 +411,18 @@ export function BookingPage() {
               <Info label="Email" value={booking.guestEmail || "Unavailable"} />
               <Info label="Phone" value={booking.guestPhone || "Unavailable"} />
               <Info label="Guests" value={String(booking.numberOfGuests ?? "—")} />
-              <Info label="Conversation" value={booking.conversationId ? "Ready" : "Missing"} />
-              <Info label="Last synced" value={formatDateTime(booking.lastSyncedAt)} />
+              {direct ? (
+                <>
+                  <Info label="Source" value="Direct (manual)" />
+                  <Info label="Created" value={formatDateTime(booking.lastSyncedAt)} />
+                  {booking.remarks && <Info label="Notes" value={booking.remarks} />}
+                </>
+              ) : (
+                <>
+                  <Info label="Conversation" value={booking.conversationId ? "Ready" : "Missing"} />
+                  <Info label="Last synced" value={formatDateTime(booking.lastSyncedAt)} />
+                </>
+              )}
             </dl>
           </div>
         </aside>
@@ -410,7 +610,7 @@ function RegistrationCard({
                   <AlertDialogDescription>
                     {lastEmail?.sentAt
                       ? `Already emailed${lastEmail.to ? ` to ${lastEmail.to}` : ""} on ${formatDateTime(lastEmail.sentAt)}. Send again?`
-                      : "Paste the guest's email from the chat. They'll get a branded email asking them to register with this link."}
+                      : "Enter the guest's email. They'll get a branded email asking them to register with this link."}
                   </AlertDialogDescription>
                   <div className="mt-4 space-y-2">
                     <Label htmlFor={`email-${invite.id}`}>Guest email</Label>

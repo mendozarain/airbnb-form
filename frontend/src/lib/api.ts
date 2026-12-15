@@ -3,6 +3,7 @@ import type {
   BookingSummary,
   CreateBookingInviteInput,
   CreateInviteInput,
+  CreateManualBookingInput,
   EmailTemplate,
   EmailTemplateKind,
   EmailTemplateSet,
@@ -12,7 +13,8 @@ import type {
   PublicInvite,
   SettingsStatus,
   SubmissionDetail,
-  SubmissionSummary
+  SubmissionSummary,
+  UpdateManualBookingInput
 } from "@cozy-d-714/shared";
 import { getAuthToken } from "./auth-client";
 
@@ -36,7 +38,16 @@ export const api = {
     request<{ ok: true }>(`/api/admin/invites/${id}/booking`, { method: "PATCH", body: { bookingId } }),
   listBookings: (params: { start?: string; end?: string; status?: string; query?: string } = {}) =>
     request<{ bookings: BookingSummary[] }>(`/api/admin/bookings${queryString(params)}`),
+  createManualBooking: (body: CreateManualBookingInput) =>
+    request<{ booking: BookingSummary; inviteId: string; guestUrl: string; expiresAt: string }>(
+      "/api/admin/bookings",
+      { method: "POST", body }
+    ),
   getBooking: (id: string) => request<{ booking: BookingDetail }>(`/api/admin/bookings/${id}`),
+  updateManualBooking: (id: string, body: UpdateManualBookingInput) =>
+    request<{ booking: BookingDetail }>(`/api/admin/bookings/${id}`, { method: "PATCH", body }),
+  deleteManualBooking: (id: string) =>
+    request<{ ok: true }>(`/api/admin/bookings/${id}`, { method: "DELETE" }),
   listUncategorizedRegistrations: () =>
     request<{ registrations: Array<{ invite: InviteSummary; submission?: SubmissionSummary | null }> }>(
       "/api/admin/bookings/uncategorized/list"

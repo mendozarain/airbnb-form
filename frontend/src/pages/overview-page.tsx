@@ -120,7 +120,7 @@ export function OverviewPage() {
               <CardHeader>
                 <div>
                   <CardTitle>Upcoming stays</CardTitle>
-                  <CardDescription>The next accepted Hostex bookings</CardDescription>
+                  <CardDescription>The next accepted bookings</CardDescription>
                 </div>
                 <Button asChild variant="secondary" size="sm">
                   <Link to="/admin/registrations">View all</Link>
@@ -149,7 +149,7 @@ export function OverviewPage() {
                   <EmptyState
                     icon={CalendarX2}
                     title="No upcoming stays yet"
-                    description="New accepted Hostex bookings will show up here."
+                    description="New accepted bookings will show up here."
                     action={
                       <Button variant="secondary" size="sm" onClick={() => void load()}>
                         <RefreshCw className="size-4" />

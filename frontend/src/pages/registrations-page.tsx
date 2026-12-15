@@ -2,6 +2,7 @@ import {
   CalendarX2,
   Inbox,
   MessageCircle,
+  Plus,
   RefreshCw,
   Search,
   SearchX,
@@ -9,13 +10,24 @@ import {
   UserRound
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
-import type { BookingSummary, InviteSummary, SettingsStatus } from "@cozy-d-714/shared";
+import { PURPOSES, type BookingSummary, type InviteSummary, type Purpose, type SettingsStatus } from "@cozy-d-714/shared";
+import {
+  AlertDialog,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogTitle,
+  AlertDialogTrigger
+} from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { LoadError, LoadingCard, LoadingChip } from "@/components/ui/loading";
 import { Row } from "@/components/ui/row";
 import { Select } from "@/components/ui/select";
@@ -95,28 +107,31 @@ export function RegistrationsPage() {
     <div className="space-y-6">
       <PageHeader
         title="Registrations"
-        description="Every guest link and submission, organized under its Hostex booking."
+        description="Every guest link and submission, organized under its booking."
         actions={
-          <Button
-            variant="secondary"
-            loading={syncing}
-            loadingText="Syncing…"
-            onClick={async () => {
-              setSyncing(true);
-              try {
-                const result = await api.syncBookings();
-                toast.success(`Synced ${result.found ?? 0} Hostex reservation(s); no messages were sent`);
-                await load();
-              } catch (reason) {
-                toast.error(reason instanceof Error ? reason.message : "Sync failed");
-              } finally {
-                setSyncing(false);
-              }
-            }}
-          >
-            <MessageCircle className="size-4" />
-            Sync Hostex
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="secondary"
+              loading={syncing}
+              loadingText="Syncing…"
+              onClick={async () => {
+                setSyncing(true);
+                try {
+                  const result = await api.syncBookings();
+                  toast.success(`Synced ${result.found ?? 0} Hostex reservation(s); no messages were sent`);
+                  await load();
+                } catch (reason) {
+                  toast.error(reason instanceof Error ? reason.message : "Sync failed");
+                } finally {
+                  setSyncing(false);
+                }
+              }}
+            >
+              <MessageCircle className="size-4" />
+              Sync Hostex
+            </Button>
+            <AddDirectBookingDialog />
+          </div>
         }
       />
 
@@ -235,6 +250,218 @@ export function RegistrationsPage() {
         </Card>
       )}
     </div>
+  );
+}
+
+function manilaDateOffset(days: number) {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Manila",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).formatToParts(new Date(Date.now() + days * 86_400_000));
+  const map = Object.fromEntries(parts.filter((part) => part.type !== "literal").map((part) => [part.type, part.value]));
+  return `${map.year}-${map.month}-${map.day}`;
+}
+
+function clampGuests(value: number) {
+  return Math.min(10, Math.max(1, Math.trunc(value) || 1));
+}
+
+function AddDirectBookingDialog() {
+  const navigate = useNavigate();
+  const [open, setOpen] = useState(false);
+  const [guestName, setGuestName] = useState("");
+  const [checkIn, setCheckIn] = useState(() => manilaDateOffset(0));
+  const [checkOut, setCheckOut] = useState(() => manilaDateOffset(1));
+  const [numberOfGuests, setNumberOfGuests] = useState(1);
+  const [purpose, setPurpose] = useState<Purpose>("Tenant");
+  const [guestEmail, setGuestEmail] = useState("");
+  const [guestPhone, setGuestPhone] = useState("");
+  const [remarks, setRemarks] = useState("");
+  const [creating, setCreating] = useState(false);
+
+  const resetForm = () => {
+    setGuestName("");
+    setCheckIn(manilaDateOffset(0));
+    setCheckOut(manilaDateOffset(1));
+    setNumberOfGuests(1);
+    setPurpose("Tenant");
+    setGuestEmail("");
+    setGuestPhone("");
+    setRemarks("");
+  };
+
+  const datesValid = Boolean(checkIn && checkOut && checkOut >= checkIn);
+
+  return (
+    <AlertDialog
+      open={open}
+      onOpenChange={(nextOpen) => {
+        setOpen(nextOpen);
+        if (nextOpen) resetForm();
+      }}
+    >
+      <AlertDialogTrigger asChild>
+        <Button>
+          <Plus className="size-4" />
+          Add registration
+        </Button>
+      </AlertDialogTrigger>
+      <AlertDialogContent className="max-h-[90vh] max-w-lg overflow-y-auto">
+        <form
+          onSubmit={async (event) => {
+            event.preventDefault();
+            if (!datesValid) return;
+            setCreating(true);
+            try {
+              const result = await api.createManualBooking({
+                guestName: guestName.trim() || undefined,
+                guestEmail: guestEmail.trim() || undefined,
+                guestPhone: guestPhone.trim() || undefined,
+                checkIn,
+                checkOut,
+                numberOfGuests: clampGuests(numberOfGuests),
+                purpose,
+                remarks: remarks.trim() || undefined
+              });
+              let copied = false;
+              try {
+                await navigator.clipboard.writeText(result.guestUrl);
+                copied = true;
+              } catch {
+                // Clipboard may be unavailable outside secure gesture contexts.
+              }
+              toast.success(
+                copied ? "Direct registration created and link copied" : "Direct registration created"
+              );
+              setOpen(false);
+              navigate(`/admin/bookings/${result.booking.id}`);
+            } catch (reason) {
+              toast.error(reason instanceof Error ? reason.message : "Could not create registration");
+            } finally {
+              setCreating(false);
+            }
+          }}
+        >
+          <AlertDialogTitle>Add direct registration</AlertDialogTitle>
+          <AlertDialogDescription>
+            For guests who booked directly outside Airbnb, Agoda, or Booking.com. Creates the booking and
+            an active registration link without sending anything automatically.
+          </AlertDialogDescription>
+
+          <div className="mt-4 space-y-4">
+            <div className="space-y-2">
+              <Label htmlFor="manual-guest-name">Guest name</Label>
+              <Input
+                id="manual-guest-name"
+                placeholder="e.g. Maria Santos (optional)"
+                value={guestName}
+                onChange={(event) => setGuestName(event.target.value)}
+              />
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-2">
+                <Label htmlFor="manual-check-in">Check-in</Label>
+                <Input
+                  id="manual-check-in"
+                  type="date"
+                  required
+                  value={checkIn}
+                  onChange={(event) => {
+                    const next = event.target.value;
+                    setCheckIn(next);
+                    if (next && checkOut && next > checkOut) setCheckOut(next);
+                  }}
+                />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="manual-check-out">Check-out</Label>
+                <Input
+                  id="manual-check-out"
+                  type="date"
+                  required
+                  min={checkIn}
+                  value={checkOut}
+                  onChange={(event) => setCheckOut(event.target.value)}
+                />
+              </div>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-2">
+                <Label htmlFor="manual-guests">Number of guests</Label>
+                <Input
+                  id="manual-guests"
+                  type="number"
+                  min={1}
+                  max={10}
+                  required
+                  value={numberOfGuests}
+                  onChange={(event) => setNumberOfGuests(clampGuests(Number(event.target.value)))}
+                />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="manual-purpose">Purpose</Label>
+                <Select
+                  id="manual-purpose"
+                  value={purpose}
+                  onChange={(event) => setPurpose(event.target.value as Purpose)}
+                >
+                  {PURPOSES.map((value) => (
+                    <option key={value}>{value}</option>
+                  ))}
+                </Select>
+              </div>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-2">
+                <Label htmlFor="manual-guest-email">Guest email (optional)</Label>
+                <Input
+                  id="manual-guest-email"
+                  type="email"
+                  placeholder="guest@example.com"
+                  value={guestEmail}
+                  onChange={(event) => setGuestEmail(event.target.value)}
+                />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="manual-guest-phone">Guest phone (optional)</Label>
+                <Input
+                  id="manual-guest-phone"
+                  type="tel"
+                  placeholder="+63 917 123 4567"
+                  value={guestPhone}
+                  onChange={(event) => setGuestPhone(event.target.value)}
+                />
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <Label htmlFor="manual-remarks">Notes (optional)</Label>
+              <Input
+                id="manual-remarks"
+                placeholder="e.g. Direct booking via Messenger"
+                value={remarks}
+                onChange={(event) => setRemarks(event.target.value)}
+              />
+            </div>
+          </div>
+
+          <AlertDialogFooter>
+            <AlertDialogCancel type="button" disabled={creating}>
+              Cancel
+            </AlertDialogCancel>
+            <Button type="submit" disabled={!datesValid} loading={creating} loadingText="Creating…">
+              <Plus className="size-4" />
+              Create registration
+            </Button>
+          </AlertDialogFooter>
+        </form>
+      </AlertDialogContent>
+    </AlertDialog>
   );
 }
 
