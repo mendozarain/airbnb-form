@@ -45,13 +45,14 @@ export function createContainer(overrides: { db?: FirestoreDb; storage?: Storage
     email,
     passImages,
     googleRecovery,
-    chat
+    chat,
+    audit
   );
   const aiReview = new AiReviewService(db, storage, settings, email, audit, dispatcher);
   const hostex = new HostexService(db, hostexClient, dispatcher);
   const invites = new InvitesService(db, storage, audit, settings, dispatcher);
   const bookings = new BookingsService(db, hostexClient, audit, email);
-  const submissions = new SubmissionsService(db, storage, audit, settings, dispatcher);
+  const submissions = new SubmissionsService(db, storage, audit, settings, dispatcher, passImages);
   const jobRunner = new JobRunner({
     db,
     dispatcher,

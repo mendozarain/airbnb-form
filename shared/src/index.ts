@@ -176,6 +176,10 @@ export const updateSubmissionSchema = z.object({
   guests: z.array(editableGuestSchema).min(1).max(MAX_GUESTS)
 });
 
+export const retrySubmissionEmailSchema = z.object({
+  guestEmail: z.string().trim().email("Enter a valid email").optional()
+});
+
 export const publicInviteSchema = z.object({
   token: z.string(),
   checkIn: z.string(),
@@ -194,6 +198,7 @@ export type InviteStatus = (typeof INVITE_STATUSES)[number];
 export type SubmissionStatus = (typeof SUBMISSION_STATUSES)[number];
 export type GuestSubmission = z.infer<typeof guestSubmissionSchema>;
 export type UpdateSubmissionInput = z.infer<typeof updateSubmissionSchema>;
+export type RetrySubmissionEmailInput = z.infer<typeof retrySubmissionEmailSchema>;
 export type CreateInviteInput = z.infer<typeof createInviteSchema>;
 export type CreateBookingInviteInput = z.infer<typeof createBookingInviteSchema>;
 export type UpdateInviteInput = z.infer<typeof updateInviteSchema>;
@@ -337,6 +342,7 @@ export type EntrancePassChatDelivery = {
 };
 
 export type SubmissionDetail = SubmissionSummary & {
+  entrancePassUrl?: string | null;
   chatDeliveries?: EntrancePassChatDelivery[];
   buildingCode: BuildingCode;
   unitNumber: string;

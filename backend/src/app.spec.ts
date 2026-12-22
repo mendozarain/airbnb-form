@@ -190,6 +190,125 @@ describe("Hono API & Firebase Auth", () => {
     expect(await deleteRes.json()).toEqual({ ok: true });
   });
 
+  it("exposes entrancePassUrl and allows editing guestEmail when retrying submission email", async () => {
+    const { app, container, db } = setup();
+    const now = new Date().toISOString();
+    await db.bookings.doc("booking-direct").set({
+      id: "booking-direct",
+      reservationCode: "DIRECT-20261216-ABC123",
+      stayCode: "DIRECT-20261216-ABC123",
+      propertyId: 12684960,
+      channelType: "direct",
+      channelId: null,
+      listingId: null,
+      status: "accepted",
+      stayStatus: null,
+      guestName: "Direct Guest",
+      guestEmail: null,
+      guestPhone: null,
+      numberOfGuests: 1,
+      numberOfAdults: 1,
+      numberOfChildren: 0,
+      conversationId: null,
+      checkIn: "2026-12-16",
+      checkOut: "2026-12-17",
+      bookedAt: now,
+      cancelledAt: null,
+      creator: "mendozarhainne@gmail.com",
+      remarks: null,
+      lastSyncedAt: now,
+      createdAt: now,
+      updatedAt: now
+    });
+    await db.invites.doc("invite-direct").set({
+      id: "invite-direct",
+      tokenHash: "hash-1",
+      publicToken: "tok-1",
+      bookingId: "booking-direct",
+      parentInviteId: null,
+      checkIn: "2026-12-16",
+      checkOut: "2026-12-17",
+      purpose: "Tenant",
+      status: "submitted",
+      expectedGuestCount: 1,
+      expiresAt: now,
+      submittedAt: now,
+      revokedAt: null,
+      revokedReason: null,
+      createdAt: now
+    });
+    await db.submissions.doc("sub-direct").set({
+      id: "sub-direct",
+      inviteId: "invite-direct",
+      bookingId: "booking-direct",
+      guestEmail: "wrong@yahoo.com",
+      buildingCode: "D",
+      unitNumber: "714",
+      checkIn: "2026-12-16",
+      checkOut: "2026-12-17",
+      purpose: "Tenant",
+      ownerName: "Joanne Mendoza",
+      ownerContact: "+639000000000",
+      status: "submitted_email_failed",
+      createdAt: now,
+      updatedAt: now,
+      guests: [{ id: "g-1", fullName: "Direct Guest", age: null, requiresId: true, createdAt: now, files: [] }],
+      aiReview: null,
+      runs: [
+        {
+          id: "run-1",
+          status: "submitted_email_failed",
+          errorMessage: "suppressed by AgentMail: bounced",
+          screenshotStorageKey: "automation/test-entrance-pass-before-submit.png",
+          createdAt: now,
+          finishedAt: now
+        }
+      ],
+      chatDeliveries: []
+    });
+
+    const sendSpy = jest
+      .spyOn(container.email, "sendEntrancePass")
+      .mockResolvedValue({ messageId: "msg-1", threadId: undefined });
+
+    const headers = {
+      Authorization: "Bearer valid-admin",
+      "Content-Type": "application/json"
+    };
+
+    const getRes = await app.request("/api/admin/submissions/sub-direct", {
+      headers: { Authorization: "Bearer valid-admin" }
+    });
+    expect(getRes.status).toBe(200);
+    const detail = (await getRes.json()) as { submission: { entrancePassUrl: string | null } };
+    expect(detail.submission.entrancePassUrl).toContain("https://cozy-d714.web.app/api/entrance-pass/");
+
+    const invalidRes = await app.request("/api/admin/submissions/sub-direct/retry-email", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ guestEmail: "not-an-email" })
+    });
+    expect(invalidRes.status).toBe(400);
+
+    const retryRes = await app.request("/api/admin/submissions/sub-direct/retry-email", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ guestEmail: "fixed@gmail.com" })
+    });
+    expect(retryRes.status).toBe(200);
+    expect(await retryRes.json()).toEqual({
+      ok: true,
+      status: "submitted_email_sent",
+      guestEmail: "fixed@gmail.com"
+    });
+    expect(sendSpy).toHaveBeenCalledWith(
+      "fixed@gmail.com",
+      expect.any(Object),
+      expect.stringContaining("/api/entrance-pass/"),
+      expect.any(Object)
+    );
+  });
+
   it("rejects unauthenticated /internal/jobs calls in production", async () => {
     process.env.NODE_ENV = "production";
     process.env.GCP_TASKS_INVOKER_SA = "cozy-invoker@cozy-d714.iam.gserviceaccount.com";

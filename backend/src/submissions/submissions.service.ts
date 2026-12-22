@@ -6,6 +6,7 @@ import {
   type UpdateSubmissionInput
 } from "@cozy-d-714/shared";
 import type { AuditActor, AuditService } from "../audit/audit.service.js";
+import type { PassImageService } from "../automation/pass-image.service.js";
 import { conflict, notFound } from "../common/errors.js";
 import { deleteAfterIso, safeFileName, uploadKey, type UploadRequest } from "../common/upload.js";
 import type { FirestoreDb } from "../db/firestore.js";
@@ -20,7 +21,8 @@ export class SubmissionsService {
     private readonly storage: StorageService,
     private readonly audit: AuditService,
     private readonly settings: SettingsService,
-    private readonly jobs?: JobDispatcher
+    private readonly jobs?: JobDispatcher,
+    private readonly passImages?: PassImageService
   ) {}
 
   async list(filter?: string) {
@@ -79,6 +81,16 @@ export class SubmissionsService {
         }))
     );
 
+    const passKey = runs.find((run) => run.screenshotStorageKey)?.screenshotStorageKey;
+    let entrancePassUrl: string | null = null;
+    if (passKey && this.passImages) {
+      try {
+        entrancePassUrl = this.passImages.createUrl(passKey);
+      } catch {
+        entrancePassUrl = null;
+      }
+    }
+
     return {
       submission: {
         id: submission.id,
@@ -93,6 +105,7 @@ export class SubmissionsService {
         status: submission.status,
         createdAt: submission.createdAt,
         latestError: runs[0]?.errorMessage ?? null,
+        entrancePassUrl,
         chatDeliveries: chatDeliveries.map((delivery) => ({
           id: delivery.id,
           status: delivery.status,
