@@ -1,6 +1,7 @@
 import {
   ArrowLeft,
   Clock,
+  ExternalLink,
   ShieldCheck,
   Sparkles,
   CheckCircle2,
@@ -47,6 +48,8 @@ export function SubmissionPage() {
   const [loading, setLoading] = useState(true);
   const [acting, setActing] = useState(false);
   const [editing, setEditing] = useState(false);
+  const [emailDialogOpen, setEmailDialogOpen] = useState(false);
+  const [recipientEmail, setRecipientEmail] = useState("");
   const [draft, setDraft] = useState<{
     guestEmail: string;
     purpose: SubmissionDetail["purpose"];
@@ -121,9 +124,19 @@ export function SubmissionPage() {
   ].includes(submission.status);
   const canRetryEmail = submission.status === "submitted_email_failed";
   const canResendEmail = submission.status === "submitted_email_sent";
+  const canSendEmail = canRetryEmail || canResendEmail;
   const isRunning = ["queued", "submitting"].includes(submission.status);
   const canOverrideAi =
     ["ai_review_required", "rejected"].includes(submission.status) && Boolean(submission.aiReview);
+
+  function openEmailDialog() {
+    setRecipientEmail(submission?.guestEmail ?? "");
+    setEmailDialogOpen(true);
+  }
+
+  const trimmedRecipient = recipientEmail.trim();
+  const emailChanged =
+    Boolean(trimmedRecipient) && trimmedRecipient !== submission.guestEmail.trim();
 
   return (
     <div className="space-y-7 pb-24 sm:pb-0">
@@ -157,7 +170,48 @@ export function SubmissionPage() {
       />
 
       {submission.latestError && (
-        <div className="rounded-xl bg-surface-raised p-5 text-base text-danger">{submission.latestError}</div>
+        <div className="space-y-3 rounded-xl bg-surface-raised p-5 text-base text-danger">
+          <p>{submission.latestError}</p>
+          {canRetryEmail && (
+            <div>
+              <Button variant="secondary" size="sm" disabled={acting} onClick={openEmailDialog}>
+                <Edit3 className="size-4" />
+                Edit email &amp; retry
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {submission.entrancePassUrl && (
+        <section className="sg-enter space-y-4 rounded-xl bg-surface-raised p-5 sm:p-6">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-heading-s">Entrance pass</h2>
+              <p className="text-sm text-ink-muted">
+                Captured from the building management form. Open full size to save or forward manually.
+              </p>
+            </div>
+            <Button asChild variant="secondary" size="sm">
+              <a href={submission.entrancePassUrl} target="_blank" rel="noreferrer">
+                <ExternalLink className="size-4" />
+                Open full size
+              </a>
+            </Button>
+          </div>
+          <a
+            href={submission.entrancePassUrl}
+            target="_blank"
+            rel="noreferrer"
+            className="block max-w-md overflow-hidden rounded-lg border border-hairline bg-surface"
+          >
+            <img
+              src={submission.entrancePassUrl}
+              alt="Matina Enclaves entrance pass"
+              className="max-h-72 w-full object-contain"
+            />
+          </a>
+        </section>
       )}
 
       {Boolean(submission.chatDeliveries?.length) && (
@@ -606,40 +660,92 @@ export function SubmissionPage() {
           </>
         )}
         {canRetryEmail && (
-          <Button
-            loading={acting}
-            loadingText="Sending…"
-            onClick={() => void act(() => api.retrySubmissionEmail(id), "Entrance pass emailed")}
-          >
+          <Button disabled={acting} onClick={openEmailDialog}>
             <Mail className="size-4" />
             Retry email
           </Button>
         )}
         {canResendEmail && (
-          <AlertDialog>
-            <AlertDialogTrigger asChild>
-              <Button variant="secondary" disabled={acting}>
-                <Mail className="size-4" />
-                Resend email
-              </Button>
-            </AlertDialogTrigger>
-            <AlertDialogContent>
-              <AlertDialogTitle>Resend the entrance pass?</AlertDialogTitle>
-              <AlertDialogDescription>
-                This sends another copy of the entrance pass to {submission.guestEmail}.
-              </AlertDialogDescription>
-              <AlertDialogFooter>
-                <AlertDialogCancel>Cancel</AlertDialogCancel>
-                <AlertDialogAction
-                  onClick={() => void act(() => api.retrySubmissionEmail(id), "Entrance pass resent")}
-                >
-                  Resend email
-                </AlertDialogAction>
-              </AlertDialogFooter>
-            </AlertDialogContent>
-          </AlertDialog>
+          <Button variant="secondary" disabled={acting} onClick={openEmailDialog}>
+            <Mail className="size-4" />
+            Resend email
+          </Button>
         )}
       </ActionBar>
+
+      {canSendEmail && (
+        <AlertDialog open={emailDialogOpen} onOpenChange={setEmailDialogOpen}>
+          <AlertDialogContent>
+            <form
+              onSubmit={async (event) => {
+                event.preventDefault();
+                if (!trimmedRecipient) return;
+                setActing(true);
+                try {
+                  await api.retrySubmissionEmail(id, trimmedRecipient);
+                  setEmailDialogOpen(false);
+                  toast.success(
+                    canResendEmail && !emailChanged
+                      ? `Entrance pass resent to ${trimmedRecipient}`
+                      : `Entrance pass emailed to ${trimmedRecipient}`
+                  );
+                  await load();
+                } catch (error) {
+                  toast.error(error instanceof Error ? error.message : "Could not send entrance pass");
+                  await load();
+                } finally {
+                  setActing(false);
+                }
+              }}
+            >
+              <AlertDialogTitle>
+                {canRetryEmail ? "Edit email & retry" : "Resend the entrance pass?"}
+              </AlertDialogTitle>
+              <AlertDialogDescription>
+                {canRetryEmail
+                  ? "Fix the guest email if it bounced or had a typo, then send the entrance pass."
+                  : "Send another copy of the entrance pass, or update the guest email first."}
+              </AlertDialogDescription>
+              <div className="mt-4 space-y-2">
+                <Label htmlFor="retry-guest-email">Guest email</Label>
+                <Input
+                  id="retry-guest-email"
+                  type="email"
+                  autoComplete="email"
+                  required
+                  value={recipientEmail}
+                  onChange={(event) => setRecipientEmail(event.target.value)}
+                />
+                {emailChanged && (
+                  <p className="text-xs text-ink-muted">
+                    Saves <span className="font-mono text-ink">{trimmedRecipient}</span> on this
+                    registration and sends the entrance pass there.
+                  </p>
+                )}
+              </div>
+              <AlertDialogFooter>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  disabled={acting}
+                  onClick={() => setEmailDialogOpen(false)}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  type="submit"
+                  loading={acting}
+                  loadingText="Sending…"
+                  disabled={!trimmedRecipient}
+                >
+                  <Mail className="size-4" />
+                  {emailChanged ? "Save & send email" : canRetryEmail ? "Retry email" : "Resend email"}
+                </Button>
+              </AlertDialogFooter>
+            </form>
+          </AlertDialogContent>
+        </AlertDialog>
+      )}
     </div>
   );
 }

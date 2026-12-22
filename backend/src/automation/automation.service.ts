@@ -6,6 +6,7 @@ import {
   type Purpose,
   type SubmissionStatus
 } from "@cozy-d-714/shared";
+import type { AuditActor, AuditService } from "../audit/audit.service.js";
 import { conflict, notFound } from "../common/errors.js";
 import type { FirestoreDb } from "../db/firestore.js";
 import type { SettingsService } from "../settings/settings.service.js";
@@ -40,7 +41,8 @@ export class AutomationService {
     private readonly email: EmailService,
     private readonly passImages: PassImageService,
     private readonly googleRecovery: GoogleSessionRecoveryService,
-    private readonly chat: EntrancePassChatService
+    private readonly chat: EntrancePassChatService,
+    private readonly audit?: AuditService
   ) {}
 
   async processQueue() {
@@ -81,21 +83,46 @@ export class AutomationService {
     }
   }
 
-  async retryEmail(submissionId: string) {
+  async retryEmail(
+    submissionId: string,
+    options?: { guestEmail?: string },
+    actor?: AuditActor
+  ) {
+    const requestedEmail = options?.guestEmail?.trim();
     const ref = this.db.submissions.doc(submissionId);
-    const { submission, run } = await this.db.firestore.runTransaction(async (tx) => {
-      const sub = (await tx.get(ref)).data();
-      if (!sub) throw notFound("Submission not found");
-      if (!EMAIL_SENDABLE_STATUSES.includes(sub.status)) {
-        throw conflict("Submission does not have an entrance pass email to send");
+    const { submission, run, previousEmail, emailChanged } = await this.db.firestore.runTransaction(
+      async (tx) => {
+        const sub = (await tx.get(ref)).data();
+        if (!sub) throw notFound("Submission not found");
+        if (!EMAIL_SENDABLE_STATUSES.includes(sub.status)) {
+          throw conflict("Submission does not have an entrance pass email to send");
+        }
+        const latestRun = [...(sub.runs ?? [])].sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+        if (!latestRun?.screenshotStorageKey) {
+          throw conflict("Entrance pass screenshot is missing");
+        }
+        const targetEmail = requestedEmail || sub.guestEmail;
+        const changed = targetEmail !== sub.guestEmail;
+        tx.update(ref, {
+          status: "submitted",
+          ...(changed ? { guestEmail: targetEmail } : {}),
+          updatedAt: new Date().toISOString()
+        });
+        return {
+          submission: { ...sub, guestEmail: targetEmail },
+          run: latestRun,
+          previousEmail: sub.guestEmail,
+          emailChanged: changed
+        };
       }
-      const latestRun = [...(sub.runs ?? [])].sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
-      if (!latestRun?.screenshotStorageKey) {
-        throw conflict("Entrance pass screenshot is missing");
-      }
-      tx.update(ref, { status: "submitted", updatedAt: new Date().toISOString() });
-      return { submission: sub, run: latestRun };
-    });
+    );
+
+    if (emailChanged) {
+      await this.audit?.record(actor, "submission.email_updated", "submission", submissionId, {
+        previousEmail,
+        guestEmail: submission.guestEmail
+      });
+    }
 
     let deliveryId: string | undefined;
     let emailAccepted = false;
@@ -121,7 +148,7 @@ export class AutomationService {
       emailAccepted = true;
       if (deliveryId) await this.chat.emailSent(submissionId, deliveryId);
       await this.updateRunAndStatus(submissionId, run.id, "submitted_email_sent", "submitted_email_sent", null);
-      return { ok: true, status: "submitted_email_sent" };
+      return { ok: true, status: "submitted_email_sent", guestEmail: submission.guestEmail };
     } catch (error) {
       if (emailAccepted) throw error;
       if (deliveryId) await this.chat.emailFailed(submissionId, deliveryId);

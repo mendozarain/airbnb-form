@@ -9,6 +9,7 @@ import {
   emailInviteSchema,
   guestSubmissionSchema,
   regenerateInviteSchema,
+  retrySubmissionEmailSchema,
   updateInviteSchema,
   updateManualBookingSchema,
   updateSubmissionSchema,
@@ -195,9 +196,10 @@ export function createApp(container: AppContainer, options: { verifyToken?: Toke
   admin.post("/submissions/:id/ai-review/notify", async (c) =>
     c.json(await container.aiReview.retryNotification(c.req.param("id"), c.get("admin")))
   );
-  admin.post("/submissions/:id/retry-email", async (c) =>
-    c.json(await container.automation.retryEmail(c.req.param("id")))
-  );
+  admin.post("/submissions/:id/retry-email", async (c) => {
+    const body = await parseBody(c, retrySubmissionEmailSchema);
+    return c.json(await container.automation.retryEmail(c.req.param("id"), body, c.get("admin")));
+  });
   admin.post("/submissions/:id/chat-deliveries/:deliveryId/retry", async (c) =>
     c.json(await container.chat.retry(c.req.param("id"), c.req.param("deliveryId")))
   );

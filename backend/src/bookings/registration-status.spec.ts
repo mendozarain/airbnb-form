@@ -27,6 +27,23 @@ describe("bookingRegistrationStatus", () => {
       )
     ).toBe("done");
   });
+
+  it("places a submitted registration with a failed email in review", () => {
+    expect(
+      bookingRegistrationStatus(
+        [
+          {
+            status: "SUBMITTED",
+            expiresAt: date("2026-08-08"),
+            revokedAt: null,
+            submission: { status: "submitted_email_failed" }
+          }
+        ],
+        date("2026-08-05"),
+        now
+      )
+    ).toBe("review");
+  });
 });
 
 function date(value: string) {

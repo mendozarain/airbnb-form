@@ -22,7 +22,7 @@ export function bookingRegistrationStatus(
   );
   if (
     statuses.some((status) =>
-      ["submitted", "submitted_email_failed", "submitted_email_sent"].includes(status)
+      ["submitted", "submitted_email_sent"].includes(status)
     )
   ) {
     return "done";
@@ -36,7 +36,8 @@ export function bookingRegistrationStatus(
         "ready_for_review",
         "queued",
         "submitting",
-        "failed"
+        "failed",
+        "submitted_email_failed"
       ].includes(status)
     )
   ) {

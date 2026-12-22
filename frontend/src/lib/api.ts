@@ -123,9 +123,10 @@ export const api = {
     request<{ status: string }>(`/api/admin/submissions/${id}/chat-deliveries/${deliveryId}/reconcile`, {
       method: "POST"
     }),
-  retrySubmissionEmail: (id: string) =>
-    request<{ ok: true; status: string }>(`/api/admin/submissions/${id}/retry-email`, {
-      method: "POST"
+  retrySubmissionEmail: (id: string, guestEmail?: string) =>
+    request<{ ok: true; status: string; guestEmail?: string }>(`/api/admin/submissions/${id}/retry-email`, {
+      method: "POST",
+      body: guestEmail !== undefined ? { guestEmail } : undefined
     }),
   rejectSubmission: (id: string) =>
     request<{ ok: true }>(`/api/admin/submissions/${id}/reject`, { method: "POST" }),
