@@ -270,8 +270,8 @@ describe("HostexService", () => {
           stay_code: "STAY-MULTI-1",
           property_id: 12684960,
           channel_type: "booking.com",
-          check_in_date: "2026-12-28",
-          check_out_date: "2026-12-29",
+          check_in_date: "2099-12-28",
+          check_out_date: "2099-12-29",
           status: "accepted",
           guest_name: "Carlo Reyes"
         }
