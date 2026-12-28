@@ -60,7 +60,7 @@ const parkingSection = () =>
   section(
     "Parking",
     "Parking options",
-    `${paragraph(`<strong style="color:${COLOR.ink};">Free parking</strong> is available outside the premises.`, "0 0 12px")}${paragraph(`<strong style="color:${COLOR.ink};">Paid parking</strong> is ₱250 per night. Message the host if you would like to avail parking. If arranged, tell the guard <strong style="color:${COLOR.ink};">Unit 714, Building D</strong> so they can assign your parking spot.`, "0")}`,
+    `${paragraph(`<strong style="color:${COLOR.ink};">Free parking</strong> is available outside the premises.`, "0 0 12px")}${paragraph(`<strong style="color:${COLOR.ink};">Paid parking</strong> is ₱250 per night, arranged and paid directly with security. Tell the guard <strong style="color:${COLOR.ink};">Unit 714, Building D</strong> and they will assign your parking spot.`, "0")}`,
     "car"
   );
 
@@ -160,7 +160,7 @@ export const DEFAULT_EMAIL_TEMPLATE: EmailTemplate = {
       section(
         "Good to know",
         "Frequently asked",
-        `${withIcon(iconDisc("car", "", 40), 40, `<p style="margin:0 0 6px;color:${COLOR.ink};font-family:${FONT_SANS};font-size:17px;line-height:24px;font-weight:500;">Is there parking?</p>${paragraph("Yes. Free parking is outside the premises. Paid parking is ₱250 per night; please message the host if you would like to avail parking. If you availed parking, let the guard know the unit and building number: Unit 714, Building D. They will assign your parking spot.", "0")}`, 12)}<div style="height:20px;line-height:20px;font-size:0;">&nbsp;</div>${withIcon(iconDisc("clock", "", 40), 40, `<p style="margin:0 0 6px;color:${COLOR.ink};font-family:${FONT_SANS};font-size:17px;line-height:24px;font-weight:500;">Is early check-in possible?</p>${paragraph("Yes, as long as the unit does not currently have a guest staying. Message the host for details.", "0")}`, 12)}`,
+        `${withIcon(iconDisc("car", "", 40), 40, `<p style="margin:0 0 6px;color:${COLOR.ink};font-family:${FONT_SANS};font-size:17px;line-height:24px;font-weight:500;">Is there parking?</p>${paragraph("Yes. Free parking is outside the premises. Paid parking is ₱250 per night, arranged and paid directly with security. Tell the guard Unit 714, Building D and they will assign your parking spot.", "0")}`, 12)}<div style="height:20px;line-height:20px;font-size:0;">&nbsp;</div>${withIcon(iconDisc("clock", "", 40), 40, `<p style="margin:0 0 6px;color:${COLOR.ink};font-family:${FONT_SANS};font-size:17px;line-height:24px;font-weight:500;">Is early check-in possible?</p>${paragraph("Yes, as long as the unit does not currently have a guest staying. Message the host for details.", "0")}`, 12)}`,
         "help"
       )
     ].join("\n")

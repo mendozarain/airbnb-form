@@ -103,6 +103,8 @@ describe("EmailService", () => {
     expect(DEFAULT_EMAIL_TEMPLATE.html).toContain('alt="Keys inside mailbox 714"');
     expect(DEFAULT_EMAIL_TEMPLATE.html).toContain("Appliance guide");
     expect(DEFAULT_EMAIL_TEMPLATE.html).toContain("Is there parking?");
+    expect(DEFAULT_EMAIL_TEMPLATE.html).toContain("arranged and paid directly with security");
+    expect(DEFAULT_EMAIL_TEMPLATE.html).not.toMatch(/message the host if you would like to avail parking/i);
     expect(DEFAULT_EMAIL_TEMPLATE.html).toContain("Open location in Google Maps");
     expect(DEFAULT_EMAIL_TEMPLATE.html).not.toMatch(/\battach(?:ed|ment)\b/i);
   });
@@ -131,6 +133,10 @@ describe("EmailService", () => {
     expect(DEFAULT_VISITOR_VIEWING_EMAIL_TEMPLATE.html).toContain("cloud@731");
     expect(DEFAULT_VISITOR_VIEWING_EMAIL_TEMPLATE.html).toContain("Open location in Google Maps");
     expect(DEFAULT_VISITOR_VIEWING_EMAIL_TEMPLATE.html).toContain("Paid parking");
+    expect(DEFAULT_VISITOR_VIEWING_EMAIL_TEMPLATE.html).toContain("arranged and paid directly with security");
+    expect(DEFAULT_VISITOR_VIEWING_EMAIL_TEMPLATE.html).not.toMatch(
+      /message the host if you would like to avail parking/i
+    );
     expect(DEFAULT_VISITOR_VIEWING_EMAIL_TEMPLATE.html).not.toContain("How to check in");
     expect(DEFAULT_VISITOR_VIEWING_EMAIL_TEMPLATE.html).not.toContain("Appliance guide");
     expect(DEFAULT_VISITOR_VIEWING_EMAIL_TEMPLATE.html).not.toContain("Keys");
